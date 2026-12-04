@@ -1,28 +1,35 @@
-# Graph Report - efi-latitude-5320  (2026-11-23)
+# Graph Report - efi-latitude-5320  (2026-12-04)
 
 ## Corpus Check
-- 42 files · ~35,437 words
+- 97 files · ~42,598 words
 - Verdict: corpus is large enough that graph structure adds value.
+- Unclassified: 175 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
+- WARNING: 175 of 275 files seen (64%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 347 nodes · 479 edges · 34 communities (16 shown, 18 thin omitted)
-- Extraction: 91% EXTRACTED · 8% INFERRED · 1% AMBIGUOUS · INFERRED: 37 edges (avg confidence: 0.83)
+- 468 nodes · 655 edges · 52 communities (17 shown, 35 thin omitted)
+- Extraction: 92% EXTRACTED · 7% INFERRED · 1% AMBIGUOUS · INFERRED: 46 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
+## Graph Freshness
+- Built from commit: `336f4668`
+- Run `git rev-parse HEAD` and compare to check if the graph is stale.
+- Run `graphify update .` after code changes (no API cost).
+
 ## Community Hubs (Navigation)
-- XMM Modem and Probe Decoders
+- subprocess
 - WhateverXe GPU and Boot-args
-- IOKit, SMC and NVMe Tools
-- AirDrop, AWDL and Wi-Fi/BT
+- vtbgra.c
+- ForbiddenItlwm 0.5.4-beta.2
 - Swift Tools and WhateverXe Probes
 - CPU Power Limit (PL1/ECDPTF)
-- Deep Idle Sleep (S0ixStandby)
+- install_wa3.sh
 - BIOS and Platform Settings
-- AirPlay Fix (ControlCenter)
+- hang_repro.swift
 - Graphics 0.4.4 and Metal Leak
-- Bluetooth Patching (btpin)
-- VA Driver Crash Tests
-- freezewatch Monitor
+- smcsensors.c
+- plistlib
+- btpin.c
 - Audio (AppleALC)
 - PL1 Throttle History
 - Input Devices (I2C/PS2)
@@ -44,95 +51,109 @@
 - efi_selftest
 - Genshin on macOS Intel (no path)
 - README
+- Q: đọc hiệu efi
+- airplayfix.sh.md
+- clkwin.c.md
+- gpubench.swift.md
+- install_btpin.sh.md
+- nvmesmart.c.md
+- psi_extract.py.md
+- set_deviceprop.py.md
+- uninstall_airplayfix.sh.md
+- vtdecode_check.swift.md
+- vtencode_check.swift.md
+- vtencode_verify.swift.md
+- wexcapture.sh.md
+- hwdecode.sh
+- revert_experiments.sh
+- rescue_make.sh
+- vtransfer_check.swift
+- heavy_run.sh
 
 ## God Nodes (most connected - your core abstractions)
 1. `main()` - 10 edges
 2. `WhateverXe.kext` - 9 edges
-3. `my_create()` - 8 edges
-4. `EFI folder structure` - 8 edges
-5. `S0ixStandby.kext (labrouss 0.5.4)` - 7 edges
-6. `Boot-args table` - 7 edges
-7. `read()` - 6 edges
-8. `expectedLuma()` - 6 edges
-9. `main()` - 5 edges
-10. `main()` - 5 edges
+3. `main()` - 8 edges
+4. `my_create()` - 8 edges
+5. `EFI folder structure` - 8 edges
+6. `read()` - 7 edges
+7. `Metal` - 7 edges
+8. `Boot-args table` - 7 edges
+9. `S0ixStandby.kext (labrouss 0.5.4)` - 7 edges
+10. `save()` - 6 edges
 
 ## Surprising Connections (you probably didn't know these)
+- `freezewatch.sh` --references--> `sample()`  [INFERRED]
+  docs/analysis/freezewatch.sh.md → PostInstall/Tools/gpufreq_watch.py
+- `xmm_regs.py` --references--> `read()`  [INFERRED]
+  docs/analysis/xmm_regs.py.md → PostInstall/Tools/xmm/xmm_regs.py
 - `ForbiddenItlwm 0.5.4-beta.2` --semantically_similar_to--> `AirDrop via ForbiddenItlwm AWDL`  [INFERRED] [semantically similar]
   docs/AIRDROP.md → HANDOFF_CONTEXT.md
-- `CPUFriend + HWP` --semantically_similar_to--> `CPUFriend + CPUFriendDataProvider`  [INFERRED] [semantically similar]
-  docs/HARDWARE_AND_PATCHES.md → README.md
-- `PC711Probe.kext` --semantically_similar_to--> `PC711Probe.kext`  [INFERRED] [semantically similar]
-  docs/HARDWARE_AND_PATCHES.md → HANDOFF_CONTEXT.md
-- `Wi-Fi AirportItlwm` --semantically_similar_to--> `AirportItlwm.kext`  [INFERRED] [semantically similar]
-  docs/HARDWARE_AND_PATCHES.md → README.md
-- `Bluetooth stack` --semantically_similar_to--> `BlueToolFixup/IntelBTPatcher/IntelBluetoothFirmware`  [INFERRED] [semantically similar]
-  docs/HARDWARE_AND_PATCHES.md → README.md
+- `sleep_power_test.py` --references--> `battery()`  [INFERRED]
+  docs/analysis/sleep_power_test.py.md → PostInstall/Tools/s0ix/sleep_power_test.py
+- `sleep_power_test.py` --references--> `s0ix()`  [INFERRED]
+  docs/analysis/sleep_power_test.py.md → PostInstall/Tools/s0ix/sleep_power_test.py
 
 ## Import Cycles
 - None detected.
 
 ## Hyperedges (group relationships)
+- **airplayfix install flow** — postinstall_tools_airplayfix_install_airplayfix, postinstall_tools_airplayfix_vtbgra, postinstall_tools_airplayfix_airplayfix [EXTRACTED 0.75]
+- **freezewatch install flow** — postinstall_tools_install_freezewatch, postinstall_tools_smcsensors, postinstall_tools_freezewatch [EXTRACTED 0.75]
 - **AirDrop AWDL stack** — docs_airdrop_forbiddenitlwm, docs_airdrop_btleadvfixup, docs_airdrop_wifip2pd, docs_airdrop_awdl0, docs_airdrop_itlawdl_flags [EXTRACTED 0.85]
 - **Deep Idle sleep stack** — handoff_context_s0ixstandby, handoff_context_ssdt_pepd_sta, handoff_context_ssdt_deepidle, handoff_context_pepd, handoff_context_ssdt_s3 [EXTRACTED 0.85]
 - **GPU reset storm fix set** — handoff_context_wexnoposh, handoff_context_wexleakfix, handoff_context_wexteardownfix, handoff_context_wexnoccs [EXTRACTED 0.85]
-- **freezewatch install flow** — postinstall_tools_install_freezewatch, postinstall_tools_smcsensors, postinstall_tools_freezewatch [EXTRACTED 0.75]
-- **airplayfix install flow** — postinstall_tools_airplayfix_install_airplayfix, postinstall_tools_airplayfix_vtbgra, postinstall_tools_airplayfix_airplayfix [EXTRACTED 0.75]
 - **XMM 7360 modem probe/decode tools** — postinstall_tools_xmm_xmm_decode, postinstall_tools_xmm_xmm_psi, postinstall_tools_xmm_xmm_regs, postinstall_tools_xmm_xmm_reset [EXTRACTED 0.85]
 
-## Communities (34 total, 18 thin omitted)
+## Communities (52 total, 35 thin omitted)
 
-### Community 0 - "XMM Modem and Probe Decoders"
-Cohesion: 0.14
-Nodes (16): WEXXmmProbe property, WEXXmmPsi property, WEXXmmReset property, bits(), decode(), ec(), ecline(), main() (+8 more)
+### Community 0 - "subprocess"
+Cohesion: 0.09
+Nodes (27): freezewatch.sh, WEXXmmProbe property, WEXXmmPsi property, xmm_regs.py, WEXXmmReset property, line(), sample(), captures() (+19 more)
 
 ### Community 1 - "WhateverXe GPU and Boot-args"
 Cohesion: 0.08
 Nodes (30): amfi_get_out_of_my_way=0x1, AppleIntelTGLCompat, Boot-args table, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, amfi_get_out_of_my_way=0x1 (+22 more)
 
-### Community 2 - "IOKit, SMC and NVMe Tools"
-Cohesion: 0.10
-Nodes (11): powermetrics, AppleSMC, now(), run(), cpulimit_probe.sh script, main(), now(), call() (+3 more)
-
-### Community 3 - "AirDrop, AWDL and Wi-Fi/BT"
-Cohesion: 0.07
-Nodes (29): AirportItlwm.kext (fallback), awdl0 interface / AWDL, Intel AX201 Wi-Fi, BTLEAdvFixup 0.9.1, ForbiddenItlwm 0.5.4-beta.2, IntelBTPatcher.kext, -itlawdl* boot flags, com.apple.wifip2pd launchd service (+21 more)
-
-### Community 4 - "Swift Tools and WhateverXe Probes"
-Cohesion: 0.11
-Nodes (14): CoreMedia, CoreVideo, WEXRaplProbe property, WhateverXe kext, Foundation, PostInstall/Tools, check(), check() (+6 more)
-
-### Community 5 - "CPU Power Limit (PL1/ECDPTF)"
-Cohesion: 0.09
-Nodes (16): config.plist (ACPI/Add), config.plist, S0ixStandby, Dell EC DPTF client (ECDV.DPST), SSDT-ECDPTF.dsl, SSDT-PL1.dsl, PACKAGE_RAPL_LIMIT (MCHBAR+0x59A0), add() (+8 more)
-
-### Community 6 - "Deep Idle Sleep (S0ixStandby)"
-Cohesion: 0.12
-Nodes (15): S0ixStandby PMC page, S0ixStandby kext, OpenCore config.plist, IOPMDeepIdleSupported (Deep Idle), SSDT-DEEPIDLE.dsl, ACPI Patch PEPD._STA to XSTA, SSDT-PEPD-STA.dsl, dw() (+7 more)
-
-### Community 7 - "BIOS and Platform Settings"
-Cohesion: 0.08
-Nodes (26): BIOS defaults restore procedure, Fastboot = Thorough, SATA/NVMe Operation = AHCI/NVMe, Secure Boot Disabled, SpeedStep / Speed Shift Enabled, VT-d Enabled, SK hynix BC711 NVMe, Bluetooth stack (+18 more)
-
-### Community 8 - "AirPlay Fix (ControlCenter)"
+### Community 2 - "vtbgra.c"
 Cohesion: 0.12
 Nodes (7): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script, my_create(), my_cwo(), patched()
 
-### Community 9 - "Graphics 0.4.4 and Metal Leak"
-Cohesion: 0.11
-Nodes (13): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), WindowServer memory leak (Metal POSH buffer), Metal, check_pkg(), need_root() (+5 more)
+### Community 3 - "ForbiddenItlwm 0.5.4-beta.2"
+Cohesion: 0.14
+Nodes (14): AirportItlwm.kext (fallback), awdl0 interface / AWDL, Intel AX201 Wi-Fi, BTLEAdvFixup 0.9.1, ForbiddenItlwm 0.5.4-beta.2, IntelBTPatcher.kext, -itlawdl* boot flags, com.apple.wifip2pd launchd service (+6 more)
 
-### Community 10 - "Bluetooth Patching (btpin)"
+### Community 4 - "Swift Tools and WhateverXe Probes"
+Cohesion: 0.06
+Nodes (21): CoreGraphics, CoreMedia, CoreVideo, WEXRaplProbe property, WhateverXe kext, Foundation, PostInstall/Tools, Metal (+13 more)
+
+### Community 5 - "CPU Power Limit (PL1/ECDPTF)"
+Cohesion: 0.08
+Nodes (20): config.plist (ACPI/Add), cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, Dell EC DPTF client (ECDV.DPST), SSDT-ECDPTF.dsl, SSDT-PL1.dsl (+12 more)
+
+### Community 7 - "BIOS and Platform Settings"
+Cohesion: 0.05
+Nodes (41): BIOS defaults restore procedure, Block Sleep Disabled, Fastboot = Thorough, SATA/NVMe Operation = AHCI/NVMe, Secure Boot Disabled, SpeedStep / Speed Shift Enabled, VT-d Enabled, SK hynix BC711 NVMe (+33 more)
+
+### Community 8 - "hang_repro.swift"
+Cohesion: 0.09
+Nodes (18): AppKit, AVFoundation, decodeOnce(), log(), reportNames(), spawn(), stop(), temperature() (+10 more)
+
+### Community 9 - "Graphics 0.4.4 and Metal Leak"
+Cohesion: 0.13
+Nodes (16): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), WindowServer memory leak (Metal POSH buffer), alert(), append(), sample() (+8 more)
+
+### Community 10 - "smcsensors.c"
+Cohesion: 0.10
+Nodes (11): powermetrics, AppleSMC, now(), run(), cpulimit_probe.sh script, main(), now(), call() (+3 more)
+
+### Community 11 - "plistlib"
+Cohesion: 0.09
+Nodes (16): S0ixStandby PMC page, S0ixStandby kext, OpenCore config.plist, sleep_power_test.py, IOPMDeepIdleSupported (Deep Idle), SSDT-DEEPIDLE.dsl, ACPI Patch PEPD._STA to XSTA, SSDT-PEPD-STA.dsl (+8 more)
+
+### Community 12 - "btpin.c"
 Cohesion: 0.15
 Nodes (8): BlueToolFixup/BTLEAdvFixup, bluetoothd, addChunk(), main(), matches(), parsePatterns(), scan(), x86Slice()
-
-### Community 11 - "VA Driver Crash Tests"
-Cohesion: 0.15
-Nodes (8): AppleIntelTGLGraphicsVADriver crash with 420v scaling, -wexgvanoassert, VA driver crash +0x1336f3 (GVA pixel transfer), MachO, buffer(), fill(), mean(), vaLoaded()
-
-### Community 12 - "freezewatch Monitor"
-Cohesion: 0.43
-Nodes (5): alert(), append(), sample(), freezewatch.sh script, install_freezewatch.sh script
 
 ### Community 13 - "Audio (AppleALC)"
 Cohesion: 0.33
@@ -146,32 +167,40 @@ Nodes (6): PerfLimitProbe (rolled back), CPU PL1 power throttle, SSDT-ECDPTF.aml
 Cohesion: 0.67
 Nodes (3): -vi2c-force-polling, VoodooI2C + VoodooI2CHID, VoodooPS2Controller
 
+### Community 34 - "Q: đọc hiệu efi"
+Cohesion: 0.40
+Nodes (4): Answer, Outcome, Q: đọc hiệu efi, Source Nodes
+
+### Community 50 - "vtransfer_check.swift"
+Cohesion: 0.15
+Nodes (8): AppleIntelTGLGraphicsVADriver crash with 420v scaling, -wexgvanoassert, VA driver crash +0x1336f3 (GVA pixel transfer), MachO, buffer(), fill(), mean(), vaLoaded()
+
 ## Ambiguous Edges - Review These
 - `psi_extract.py` → `xmm_psi.py`  [AMBIGUOUS]
   docs/analysis/psi_extract.py.md · relation: conceptually_related_to
+- `PerfLimitProbe (rolled back)` → `CPU PL1 power throttle`  [AMBIGUOUS]
+  HANDOFF_CONTEXT.md · relation: conceptually_related_to
 - `Display Sleep workaround (pmset)` → `Deep Idle sleep (S0ixStandby)`  [AMBIGUOUS]
   docs/SLEEP_AND_POWER_MANAGEMENT.md · relation: conceptually_related_to
 - `Deep Idle sleep (S0ixStandby)` → `pmset display-sleep workaround`  [AMBIGUOUS]
   README.md · relation: conceptually_related_to
-- `PerfLimitProbe (rolled back)` → `CPU PL1 power throttle`  [AMBIGUOUS]
-  HANDOFF_CONTEXT.md · relation: conceptually_related_to
 
 ## Knowledge Gaps
-- **76 isolated node(s):** `PATH`, `Darwin`, `MachO`, `CPUFriend + HWP`, `Wi-Fi AirportItlwm` (+71 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 143 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **18 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **78 isolated node(s):** `CoreGraphics`, `MachO`, `AVFoundation`, `Darwin`, `PATH` (+73 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 204 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **35 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `PostInstall/Tools` connect `Swift Tools and WhateverXe Probes` to `Graphics 0.4.4 and Metal Leak`, `VA Driver Crash Tests`?**
-  _High betweenness centrality (0.487) - this node is a cross-community bridge._
-- **What connects `PATH`, `Darwin`, `MachO` to the rest of the system?**
-  _76 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `XMM Modem and Probe Decoders` be split into smaller, more focused modules?**
-  _Cohesion score 0.13725490196078433 - nodes in this community are weakly interconnected._
-- **Why does `WEXRaplProbe property` connect `Swift Tools and WhateverXe Probes` to `XMM Modem and Probe Decoders`?**
-  _High betweenness centrality (0.325) - this node is a cross-community bridge._
+- **Why does `PostInstall/Tools` connect `Swift Tools and WhateverXe Probes` to `Graphics 0.4.4 and Metal Leak`, `vtransfer_check.swift`?**
+  _High betweenness centrality (0.350) - this node is a cross-community bridge._
+- **What connects `CoreGraphics`, `MachO`, `AVFoundation` to the rest of the system?**
+  _78 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `subprocess` be split into smaller, more focused modules?**
+  _Cohesion score 0.09200603318250378 - nodes in this community are weakly interconnected._
+- **Why does `WEXRaplProbe property` connect `Swift Tools and WhateverXe Probes` to `subprocess`?**
+  _High betweenness centrality (0.298) - this node is a cross-community bridge._
 - **Should `WhateverXe GPU and Boot-args` be split into smaller, more focused modules?**
   _Cohesion score 0.07586206896551724 - nodes in this community are weakly interconnected._
 
@@ -180,5 +209,5 @@ _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
 
 - **What is the exact relationship between `psi_extract.py` and `xmm_psi.py`?**
   _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._
-- **What is the exact relationship between `Display Sleep workaround (pmset)` and `Deep Idle sleep (S0ixStandby)`?**
+- **What is the exact relationship between `PerfLimitProbe (rolled back)` and `CPU PL1 power throttle`?**
   _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._

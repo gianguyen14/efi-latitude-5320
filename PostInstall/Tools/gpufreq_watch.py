@@ -24,8 +24,10 @@ def sample():
     m = re.search(r'"TGLPowerSample" = <([0-9a-f]+)>', out)
     if not m:
         return {}
-    q = struct.unpack("<16Q", bytes.fromhex(m.group(1))[:128])
-    return {"ns": q[2], "rpstat": q[3], "rc6": q[4], "req": q[7], "boost": q[8], "calls": q[12],
+    raw = bytes.fromhex(m.group(1))
+    q = struct.unpack("<16Q", raw[:128])
+    limit = struct.unpack("<Q", raw[128:136])[0] if len(raw) >= 136 else None  # GT0_PERF_LIMIT_REASONS
+    return {"limit": limit, "ns": q[2], "rpstat": q[3], "rc6": q[4], "req": q[7], "boost": q[8], "calls": q[12],
             "answered": q[13], "last": q[14], "cap": q[15]}
 
 
@@ -36,8 +38,9 @@ def line(prev, cur):
     if prev and cur["ns"] > prev["ns"]:
         slept = ((cur["rc6"] - prev["rc6"]) & 0xFFFFFFFF) * 1280
         busy = "%3.0f" % (100 - min(100, 100.0 * slept / (cur["ns"] - prev["ns"])))
-    return "%s hwMHz=%4.0f busy%%=%s reqMHz=%4d req/boost=%d/%d calls=%d answered=%d" % (
-        time.strftime("%H:%M:%S"), mhz, busy, req, cur["req"], cur["boost"], cur["calls"], cur["answered"])
+    lim = "-" if cur["limit"] is None else "0x%08x" % cur["limit"]
+    return "%s hwMHz=%4.0f busy%%=%s reqMHz=%4d req/boost=%d/%d limit=%s calls=%d answered=%d" % (
+        time.strftime("%H:%M:%S"), mhz, busy, req, cur["req"], cur["boost"], lim, cur["calls"], cur["answered"])
 
 
 prev = None

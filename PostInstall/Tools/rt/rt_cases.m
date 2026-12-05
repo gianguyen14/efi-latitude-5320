@@ -1,5 +1,5 @@
 // Software ray tracing against a CPU reference: random triangle scenes, every ray checked.
-//   rt_cases <linked.metallib> <many|query|inst|refit|compact|box|render|primdata|primgeo|primrefit|motion|curve|ift|alpha>
+//   rt_cases <linked.metallib> <many|query|inst|refit|compact|box|render|primdata|primgeo|primrefit|motion|curve|ift|alpha|rift>
 // ift and alpha use intersection function tables and need -DPLAIN with the shim (see app.sh). [run]
 // Built with -DPLAIN it is an ordinary program: it checks supportsRaytracing and compiles the .metal source itself,
 // with no knowledge of the linking. That only works with rtshim.dylib inserted.
@@ -39,6 +39,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 3) return 2;
     NSString *kind = @(argv[2]); BOOL go = argc > 3 && !strcmp(argv[3], "run"), inst = [kind isEqual:@"inst"]; BOOL refit = [kind isEqual:@"refit"], compact = [kind isEqual:@"compact"], box = [kind isEqual:@"box"], render = [kind isEqual:@"render"], motion = [kind isEqual:@"motion"], curve = [kind isEqual:@"curve"], ift = [kind isEqual:@"ift"], alpha = [kind isEqual:@"alpha"], primdata = [kind hasPrefix:@"prim"], primgeo = [kind isEqual:@"primgeo"] || [kind isEqual:@"primrefit"];
     if ([kind isEqual:@"primrefit"]) refit = YES;
+    BOOL rift = [kind isEqual:@"rift"]; if (rift) ift = render = YES;      // the function table, from a fragment shader
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue];
 #ifdef PLAIN
     if (!d.supportsRaytracing) { printf("%s: supportsRaytracing is NO\n", argv[2]); _exit(3); }
@@ -174,6 +175,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSError *err = nil;
 #ifdef PLAIN
     id<MTLLibrary> lib = [d newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil] options:nil error:&err];
+    id<MTLLibrary> others = nil;                     // SPLIT=1: the intersection functions come from a second library
     NSString *fname = primgeo ? @"primgeo" : refit || compact ? @"many" : kind;
 #else
     NSData *bytes = [NSData dataWithContentsOfFile:@(argv[1])];
@@ -184,10 +186,12 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (render) {
         MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
         rd.vertexFunction = [lib newFunctionWithName:@"vs"]; rd.fragmentFunction = [lib newFunctionWithName:fname]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        if (rift) { rd.fragmentLinkedFunctions = [MTLLinkedFunctions new]; rd.fragmentLinkedFunctions.functions = @[[lib newFunctionWithName:@"sphereAll"], [lib newFunctionWithName:@"sphereEven"]]; }
         rp = [d newRenderPipelineStateWithDescriptor:rd error:&err];
     } else if (ift || alpha) {
         NSArray<NSString *> *names = ift ? @[@"sphereAll", @"sphereEven"] : @[@"cutout"];
-        NSMutableArray<id<MTLFunction>> *fs = [NSMutableArray new]; for (NSString *x in names) [fs addObject:[lib newFunctionWithName:x]];
+        if (getenv("SPLIT")) others = [d newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil] options:nil error:&err];
+        NSMutableArray<id<MTLFunction>> *fs = [NSMutableArray new]; for (NSString *x in names) [fs addObject:[others ?: lib newFunctionWithName:x]];
         MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = [lib newFunctionWithName:fname];
         cd.linkedFunctions = [MTLLinkedFunctions new]; cd.linkedFunctions.functions = fs;
         ps = [d newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&err];
@@ -228,6 +232,15 @@ int main(int argc, char **argv) { @autoreleasepool {
         id<MTLRenderCommandEncoder> re = [c renderCommandEncoderWithDescriptor:pass];
         [re setRenderPipelineState:rp]; [re setFragmentAccelerationStructure:top atBufferIndex:0]; [re useResource:top usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
         [re setFragmentBuffer:rb offset:0 atIndex:1]; [re setFragmentBuffer:hb offset:0 atIndex:2];
+        if (rift) {
+            MTLIntersectionFunctionTableDescriptor *ft = [MTLIntersectionFunctionTableDescriptor new]; ft.functionCount = 2;
+            id<MTLIntersectionFunctionTable> table = [rp newIntersectionFunctionTableWithDescriptor:ft stage:MTLRenderStageFragment];
+            if (!table) { printf("rift: no function table\n"); _exit(1); }
+            NSArray<NSString *> *names = @[@"sphereAll", @"sphereEven"];
+            for (int j = 0; j < 2; j++) [table setFunction:[rp functionHandleWithFunction:[lib newFunctionWithName:names[j]] stage:MTLRenderStageFragment] atIndex:j];
+            [table setBuffer:sb offset:0 atIndex:0]; [table setBuffer:sb offset:SPHERES / 2 * sizeof(simd_float4) atIndex:1];
+            [re setFragmentIntersectionFunctionTable:table atBufferIndex:3];
+        }
         [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [re endEncoding];
     } else {
         id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
@@ -239,7 +252,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLIntersectionFunctionTableDescriptor *td = [MTLIntersectionFunctionTableDescriptor new]; td.functionCount = ift ? 2 : 1;
         id<MTLIntersectionFunctionTable> table = [ps newIntersectionFunctionTableWithDescriptor:td];
         NSArray<NSString *> *names = ift ? @[@"sphereAll", @"sphereEven"] : @[@"cutout"];
-        for (int j = 0; j < (int)names.count; j++) [table setFunction:[ps functionHandleWithFunction:[lib newFunctionWithName:names[j]]] atIndex:j];
+        for (int j = 0; j < (int)names.count; j++) [table setFunction:[ps functionHandleWithFunction:[others ?: lib newFunctionWithName:names[j]]] atIndex:j];
         if (ift) { [table setBuffer:sb offset:0 atIndex:0]; [table setBuffer:sb offset:SPHERES / 2 * sizeof(simd_float4) atIndex:1]; }
         [e setIntersectionFunctionTable:table atBufferIndex:3];
     }

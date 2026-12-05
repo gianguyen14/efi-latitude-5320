@@ -272,6 +272,33 @@ static NSString *oneCopyOfEachConstant(NSString *text) {
     NSString *line = [NSString stringWithFormat:@"!air.function_constants = !{%@}", join(keep, @", ")];
     return sub(text, @"^!air\\.function_constants = .*$", M, ^(NSArray *g) { return line; });
 }
+// the two table builtins, working on the buffer rtshim.m fills
+static NSString *ownTableFunctions(NSString *text, NSMutableArray *extra) {
+    NSString *t = @"%struct._visible_function_table_t addrspace(1)*";
+    NSArray *own = @[
+        @[@"air.is_null_visible_function_table", [NSString stringWithFormat:@"define internal i1 @air.is_null_visible_function_table(%@ %%t) alwaysinline {\n %%c = icmp eq %@ %%t, null\n ret i1 %%c\n}", t, t]],
+        @[@"air.get_function_pointer_visible_function_table", [NSString stringWithFormat:
+            @"define internal i8* @air.get_function_pointer_visible_function_table(%@ %%t, i32 %%i) alwaysinline {\nentry:\n %%w = bitcast %@ %%t to i32 addrspace(1)*\n"
+             " %%n = load i32, i32 addrspace(1)* %%w, align 4\n %%in = icmp ult i32 %%i, %%n\n br i1 %%in, label %%yes, label %%no\nyes:\n %%at = add i32 %%i, 64\n"
+             " %%x = zext i32 %%at to i64\n %%p = getelementptr i32, i32 addrspace(1)* %%w, i64 %%x\n %%id = load i32, i32 addrspace(1)* %%p, align 4\n"
+             " %%wide = zext i32 %%id to i64\n %%f = inttoptr i64 %%wide to i8*\n ret i8* %%f\nno:\n ret i8* null\n}", t, t]]];
+    for (NSArray *o in own) {
+        NSUInteger found = 0;
+        text = sub(text, [NSString stringWithFormat:@"^declare [^\\n]*@%@\\([^\\n]*\\n", esc(o[0])], M, ^(NSArray *g) { return @""; }, &found);
+        if (found) [extra addObject:o[1]];
+    }
+    return text;
+}
+// the table argument becomes a plain buffer at the same index
+static NSString *asBuffers(NSString *text, NSString *kind) {
+    return sub(text, [NSString stringWithFormat:@"!\"air\\.%@\", !\"air\\.location_index\", i32 (\\d+), i32 1, !\"air\\.read(?:_write)?\"", kind], 0, ^(NSArray *g) {
+        return [NSString stringWithFormat:@"!\"air.buffer\", !\"air.location_index\", i32 %@, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4", g[1]];
+    });
+}
+static NSString *withDefinitions(NSString *text, NSArray *extra) {
+    NSRange a = [text rangeOfString:@"\nattributes #" options:NSLiteralSearch]; NSUInteger i = a.location == NSNotFound ? text.length : a.location;
+    return [NSString stringWithFormat:@"%@\n%@\n%@", [text substringToIndex:i], join(extra, @"\n"), [text substringFromIndex:i]];
+}
 static NSString *emulate(Job &job, NSString *text, NSArray<WexFunction *> *funcs, NSString *what) {
     text = oneCopyOfEachConstant(text);
     NSMutableArray *sigs = [NSMutableArray new], *extra = [NSMutableArray new];
@@ -328,25 +355,87 @@ static NSString *emulate(Job &job, NSString *text, NSArray<WexFunction *> *funcs
         [job.log appendFormat:@"%@ table function %@ %@\n", what, f.name, reached[f.name] ? [NSString stringWithFormat:@"reachable from %lu call site(s)", reached[f.name].count]
             : [@"NOT callable here (rejects): " stringByAppendingString:refused[f.name] ?: @"no call site of its kind"]];
     require(!has(text, @"call air_intersection"), [@"a table call was not rewritten in " stringByAppendingString:what]);
-    NSString *t = @"%struct._visible_function_table_t addrspace(1)*";
-    NSArray *own = @[
-        @[@"air.is_null_visible_function_table", [NSString stringWithFormat:@"define internal i1 @air.is_null_visible_function_table(%@ %%t) alwaysinline {\n %%c = icmp eq %@ %%t, null\n ret i1 %%c\n}", t, t]],
-        @[@"air.get_function_pointer_visible_function_table", [NSString stringWithFormat:
-            @"define internal i8* @air.get_function_pointer_visible_function_table(%@ %%t, i32 %%i) alwaysinline {\nentry:\n %%w = bitcast %@ %%t to i32 addrspace(1)*\n"
-             " %%n = load i32, i32 addrspace(1)* %%w, align 4\n %%in = icmp ult i32 %%i, %%n\n br i1 %%in, label %%yes, label %%no\nyes:\n %%at = add i32 %%i, 64\n"
-             " %%x = zext i32 %%at to i64\n %%p = getelementptr i32, i32 addrspace(1)* %%w, i64 %%x\n %%id = load i32, i32 addrspace(1)* %%p, align 4\n"
-             " %%wide = zext i32 %%id to i64\n %%f = inttoptr i64 %%wide to i8*\n ret i8* %%f\nno:\n ret i8* null\n}", t, t]]];
-    for (NSArray *o in own) {
-        NSUInteger found = 0;
-        text = sub(text, [NSString stringWithFormat:@"^declare [^\\n]*@%@\\([^\\n]*\\n", esc(o[0])], M, ^(NSArray *g) { return @""; }, &found);
-        if (found) [extra addObject:o[1]];
+    text = asBuffers(ownTableFunctions(text, extra), @"intersection_function_table");
+    return withDefinitions(text, extra);
+}
+
+// ---- visible function tables (tables.py): calls through a table pointer become a switch over [[visible]] functions
+static NSString *const TY = @"(<[^>]+>(?: addrspace\\(\\d+\\))?\\**|\\[[^\\]]+\\](?: addrspace\\(\\d+\\))?\\**|[%\\w.]+(?: addrspace\\(\\d+\\))?\\**)";
+// splits "type attributes value"; false for what is not supported
+static bool typed(NSString *s, NSString *__strong *type, NSString *__strong *value) {
+    NSArray *m = search(s, [@"^" stringByAppendingString:TY]); if (!m) return false;
+    NSString *rest = trim([s substringFromIndex:[m[0] length]]);
+    if (search(rest, @"\\b(?:sret|byval)\\b")) return false;
+    *type = m[1];
+    if (value) *value = trim(drop([rest stringByAppendingString:@" "], @"^(?:(?:noundef|nonnull|zeroext|signext|nocapture|readonly|writeonly|readnone|noalias|inreg|\"[^\"]*\"|align \\d+|dereferenceable(?:_or_null)?\\(\\d+\\))\\s+)*", 0));
+    return true;
+}
+static WexFunction *prepareVisible(NSString *text, NSString *name) {
+    NSArray *d = search(text, [NSString stringWithFormat:@"^define (.*?) @%@\\((.*?)\\)[^()]*\\{$", esc(name)], M); if (!d) return nil;
+    NSArray *ret = search(d[1], [TY stringByAppendingString:@"$"]); if (!ret) return nil;
+    NSMutableArray *params = [NSMutableArray new];
+    for (NSString *p in splitArgs(d[2])) { NSString *t = nil; if (!typed(p, &t, nullptr)) return nil; [params addObject:t]; }
+    WexFunction *f = [WexFunction new]; f.name = name; f.ret = ret[1]; f.params = params; f.fid = functionId(name);
+    f.symbol = [NSString stringWithFormat:@"__wex_user_%08x", f.fid];
+    text = replaceWith(text, [NSString stringWithFormat:@"@%@(?![\\w.])", esc(name)], [@"@" stringByAppendingString:f.symbol]);
+    f.text = drop(text, @"^!(?:air\\.(?!function_constants)[\\w.]+|llvm\\.ident) = .*\\n", M);
+    return f;
+}
+static NSString *plainType(NSString *t) { return sub(t, @"(%[\\w.]*?)(?:\\.\\d+)?(?= |\\*|$)", 0, ^(NSArray *g) { return g[1]; }); }
+static NSString *spaceOf(NSString *t) { return [findall(t, @"addrspace\\(\\d+\\)") lastObject] ?: @""; }
+static bool fitsCall(WexFunction *f, NSString *ret, NSArray<NSString *> *types) {
+    if (![plainType(f.ret) isEqualToString:plainType(ret)] || f.params.count != types.count) return false;
+    for (NSUInteger i = 0; i < types.count; i++) {
+        NSString *a = f.params[i], *b = types[i];
+        if (!([plainType(a) isEqualToString:plainType(b)] || ([a hasSuffix:@"*"] && [b hasSuffix:@"*"] && [spaceOf(a) isEqualToString:spaceOf(b)]))) return false;
     }
-    // the table argument becomes a plain buffer at the same index
-    text = sub(text, @"!\"air\\.intersection_function_table\", !\"air\\.location_index\", i32 (\\d+), i32 1, !\"air\\.read(?:_write)?\"", 0, ^(NSArray *g) {
-        return [NSString stringWithFormat:@"!\"air.buffer\", !\"air.location_index\", i32 %@, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4", g[1]];
+    return true;
+}
+static NSString *emulateVisible(Job &job, NSString *text, NSArray<WexFunction *> *funcs, NSString *what) {
+    text = oneCopyOfEachConstant(text);
+    NSMutableArray *sigs = [NSMutableArray new], *extra = [NSMutableArray new]; NSMutableSet *reached = [NSMutableSet new];
+    text = sub(text, @"^  (?:(%[\\w.]+) = )?(?:tail |musttail |notail )?call ((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc) )*)([^@\\n]+?) (%[\\w.]+)\\((.*)\\)(?: #\\d+)?(?:, ![^\\n]*)?$", M, ^NSString *(NSArray<NSString *> *m) {
+        if ([m[3] hasPrefix:@"air_"]) return m[0];     // Apple's runtime calling an intersection function table entry
+        NSString *ret = need([m[3] componentsSeparatedByString:@" ("][0], [TY stringByAppendingString:@"$"], 0, @"unreadable call")[1];
+        NSMutableArray *types = [NSMutableArray new], *whole = [NSMutableArray new];
+        for (NSString *a in splitArgs(m[5])) {
+            NSString *t = nil, *v = nil; require(typed(a, &t, &v), [what stringByAppendingString:@": unsupported argument in a call through a function pointer"]);
+            [types addObject:t]; [whole addObject:[NSString stringWithFormat:@", %@ %@", t, v]];
+        }
+        NSString *fnty = [NSString stringWithFormat:@"%@ (%@)*", ret, join(types, @", ")];
+        NSArray *key = @[ret, types];
+        if (![sigs containsObject:key]) {
+            [sigs addObject:key]; NSUInteger n = sigs.count - 1; bool isVoid = [ret isEqualToString:@"void"];
+            NSMutableString *ps = [NSMutableString new], *cases = [NSMutableString new]; NSMutableArray *body = [NSMutableArray new]; NSUInteger j = 0;
+            for (NSUInteger i = 0; i < types.count; i++) [ps appendFormat:@", %@ %%a%lu", types[i], i];
+            for (WexFunction *f in funcs) {
+                if (!fitsCall(f, ret, types)) continue;
+                [reached addObject:f.name];
+                [cases appendFormat:@" i32 %d, label %%c%lu", (int32_t)f.fid, j];
+                [body addObject:[NSString stringWithFormat:@"c%lu:", j]]; NSMutableArray *pa = [NSMutableArray new];
+                for (NSUInteger i = 0; i < types.count; i++) {
+                    NSString *want = f.params[i], *got = types[i];
+                    if ([want isEqualToString:got]) [pa addObject:[NSString stringWithFormat:@"%@ %%a%lu", want, i]];
+                    else { [body addObject:[NSString stringWithFormat:@" %%v%lu_%lu = bitcast %@ %%a%lu to %@", j, i, got, i, want]]; [pa addObject:[NSString stringWithFormat:@"%@ %%v%lu_%lu", want, j, i]]; }
+                }
+                NSString *invoke = [NSString stringWithFormat:@"call %@ @%@(%@)", f.ret, f.symbol, join(pa, @", ")];
+                if (isVoid) [body addObjectsFromArray:@[[@" " stringByAppendingString:invoke], @" ret void"]];
+                else [body addObjectsFromArray:@[[NSString stringWithFormat:@" %%r%lu = %@", j, invoke], [NSString stringWithFormat:@" ret %@ %%r%lu", ret, j]]];
+                j++;
+            }
+            require(j, [NSString stringWithFormat:@"%@: no [[visible]] function in this library has the signature %@", what, fnty]);
+            NSMutableArray *d = [NSMutableArray arrayWithArray:@[
+                [NSString stringWithFormat:@"define internal %@ @__wex_vcall%lu(%@ %%f%@) alwaysinline {", ret, n, fnty, ps],
+                [NSString stringWithFormat:@" %%id64 = ptrtoint %@ %%f to i64", fnty], @" %id = trunc i64 %id64 to i32",
+                [NSString stringWithFormat:@" switch i32 %%id, label %%none [%@ ]", cases]]];
+            [d addObjectsFromArray:body];
+            [d addObjectsFromArray:@[@"none:", isVoid ? @" ret void" : [NSString stringWithFormat:@" ret %@ undef", ret], @"}"]];     // an empty entry: undefined in Metal as well
+            [extra addObject:join(d, @"\n")];
+        }
+        return [NSString stringWithFormat:@"  %@call %@ @__wex_vcall%lu(%@ %@%@)", [m[1] length] ? [m[1] stringByAppendingString:@" = "] : @"", ret, [sigs indexOfObject:key], fnty, m[4], join(whole, @"")];
     });
-    NSRange a = [text rangeOfString:@"\nattributes #" options:NSLiteralSearch]; NSUInteger i = a.location == NSNotFound ? text.length : a.location;
-    return [NSString stringWithFormat:@"%@\n%@\n%@", [text substringToIndex:i], join(extra, @"\n"), [text substringFromIndex:i]];
+    for (WexFunction *f in funcs) [job.log appendFormat:@"%@ visible function %@ %@\n", what, f.name, [reached containsObject:f.name] ? @"reachable" : @"matches no call here"];
+    return withDefinitions(asBuffers(ownTableFunctions(text, extra), @"visible_function_table"), extra);
 }
 
 // ---- linking (link.py)
@@ -448,14 +537,36 @@ static NSString *fixTableStore(NSString *text, NSString *what, NSUInteger *count
 }
 static int constantOf(Job &job, NSString *name) { return [need(libIR(job, name), @"constant i32 (\\d+)", 0, [@"no constant in " stringByAppendingString:name])[1] intValue]; }
 
+// the module as a function body for a metallib; old supplies the wrapper header when the writer gives raw bitcode
+static NSData *written(V module, NSData *old) {
+    V buffer = L.WriteBitcodeToMemoryBuffer(module);
+    NSData *raw = [NSData dataWithBytes:L.GetBufferStart(buffer) length:L.GetBufferSize(buffer)]; L.DisposeMemoryBuffer(buffer);
+    NSMutableData *neu = [NSMutableData new];
+    if (raw.length >= 4 && !memcmp(raw.bytes, "\xde\xc0\x17\x0b", 4)) [neu appendData:raw];   // the writer already wraps Apple targets
+    else {
+        require(old.length >= 20, @"short function");
+        uint32_t h[5]; memcpy(h, old.bytes, 20); uint32_t w[5] = {0x0B17C0DE, h[1], 20, (uint32_t)raw.length, h[4]};
+        [neu appendBytes:w length:20]; [neu appendData:raw];
+    }
+    [neu increaseLengthBy:(16 - neu.length % 16) % 16];
+    return neu;
+}
+
 // the function's bitcode with Apple's ray tracing and the missing builtins linked in, or nil when it needs neither
-static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction *> *isect, NSMutableString *listing) {
+static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction *> *isect, NSArray<WexFunction *> *shown, NSMutableString *listing) {
     NSDictionary *mem = runtimeMembers();
     V ctx = job.context(), user = parseBitcode(ctx, old);
     NSMutableSet *original = [NSMutableSet new];
     for (const Func &f : functions(user)) if (!f.declaration) [original addObject:f.name];
     NSUInteger table = 0; NSString *text = fixTableStore(irOf(user), name, &table);
     if (table) { ctx = job.context(); user = parseIR(ctx, text, @"table store"); }
+    // kernels that call through a visible function table get the library's visible functions linked in
+    bool visible = shown.count && has(irOf(user), @"!\"air.visible_function_table\"");
+    if (visible) {
+        for (WexFunction *f in shown) linkInto(job, user, parseIR(ctx, f.text, @"visible function"), @"visible function");
+        NSString *t = emulateVisible(job, irOf(user), shown, name);
+        ctx = job.context(); user = parseIR(ctx, t, @"visible function table");
+    }
     NSMutableArray<NSArray *> *ren = [NSMutableArray new]; NSMutableArray *needMembers = [NSMutableArray new];
     for (const Func &f : functions(user)) {
         NSString *n = f.name;
@@ -474,11 +585,12 @@ static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction 
     for (NSString *x in findall(builtins(), @"^define [^@\\n]*@(air\\.[\\w.]+)\\(", M)) missingNames[x] = @YES;
     NSMutableArray *missing = [NSMutableArray new];
     for (const Func &f : functions(user)) if (f.declaration && missingNames[f.name]) [missing addObject:f.name];
-    if (!ren.count && !missing.count && !table) return nil;
+    if (!ren.count && !missing.count && !table && !visible) return nil;
     NSMutableArray *what = [NSMutableArray new];
     for (NSArray *r in ren) [what addObject:r[0]];
     [what addObjectsFromArray:missing];
     if (table) [what addObject:@"primitive data table store"];
+    if (visible) [what addObject:@"visible function table"];
     [job.log appendFormat:@"%@ lowered ['%@']\n", name, join(what, @"', '")];
     for (NSArray *r in ren) {
         NSString *thunk = r[1], *neu = r[2]; NSArray *special = r[3];
@@ -563,17 +675,7 @@ static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction 
     [listing appendFormat:@"%@%@", listing.length ? @"\n" : @"", s];
     NSArray *left = findall(s, @"^@[\\w.]+ = external .*$", M);
     if (left.count) [job.log appendFormat:@"%@ unresolved globals %@\n", name, join(left, @" ")];
-    V buffer = L.WriteBitcodeToMemoryBuffer(user);
-    NSData *raw = [NSData dataWithBytes:L.GetBufferStart(buffer) length:L.GetBufferSize(buffer)]; L.DisposeMemoryBuffer(buffer);
-    NSMutableData *neu = [NSMutableData new];
-    if (raw.length >= 4 && !memcmp(raw.bytes, "\xde\xc0\x17\x0b", 4)) [neu appendData:raw];   // the writer already wraps Apple targets
-    else {
-        require(old.length >= 20, @"short function");
-        uint32_t h[5]; memcpy(h, old.bytes, 20); uint32_t w[5] = {0x0B17C0DE, h[1], 20, (uint32_t)raw.length, h[4]};
-        [neu appendBytes:w length:20]; [neu appendData:raw];
-    }
-    [neu increaseLengthBy:(16 - neu.length % 16) % 16];
-    return neu;
+    return written(user, old);
 }
 
 // metallib: header, function list (per function: NAME, HASH, OFFT, MDSZ ... ENDT), metadata, bitcode, tail sections
@@ -583,7 +685,7 @@ static uint32_t u32(NSData *b, size_t at) { require(at + 4 <= b.length, @"metall
 static void put64(NSMutableData *b, size_t at, uint64_t v) { require(at + 8 <= b.length, @"metallib out of range"); memcpy((char *)b.mutableBytes + at, &v, 8); }
 static NSData *slice(NSData *b, size_t at, size_t length) { require(at <= b.length && length <= b.length - at, @"metallib out of range"); return [b subdataWithRange:NSMakeRange(at, length)]; }
 
-static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut) {
+static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut, NSData *replacement = nil) {
     require(b.length >= 88 && !memcmp(b.bytes, "MTLB", 4), @"not a metallib");
     loadLLVM();
     uint64_t size = u64(b, 0x10), flo = u64(b, 0x18), pubo = u64(b, 0x28), bco = u64(b, 0x48), bcs = u64(b, 0x50);
@@ -610,6 +712,12 @@ static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, 
         Range t = range(at, @"TYPE");
         if (p0[t.at] == 6) [isect addObject:prepare(irOf(parseBitcode(job.context(), bodyOf(at))), nameOf(at))];
     }
+    NSMutableArray<WexFunction *> *shown = [NSMutableArray new];
+    for (auto at : entries) {                       // [[visible]] functions, for kernels that call them through a table
+        if (p0[range(at, @"TYPE").at] != 4) continue;
+        WexFunction *f = prepareVisible(irOf(parseBitcode(job.context(), bodyOf(at))), nameOf(at));
+        if (f) [shown addObject:f]; else [job.log appendFormat:@"%@ visible function left out: unsupported signature\n", nameOf(at)];
+    }
     NSMutableData *out = [slice(b, 0, bco) mutableCopy]; NSMutableData *blob = [NSMutableData new]; NSMutableString *listing = [NSMutableString new];
     NSUInteger changed = 0;
     for (auto at : entries) {
@@ -618,7 +726,7 @@ static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, 
             unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(old.bytes, (CC_LONG)old.length, digest);
             require(h.length == sizeof digest && !memcmp(p0 + h.at, digest, sizeof digest), [@"unexpected metallib layout at " stringByAppendingString:name]);
             Job one; one.log = job.log;
-            NSData *neu = lower(one, old, name, isect, listing); changed += neu != nil; neu = neu ?: old;
+            NSData *neu = replacement ?: lower(one, old, name, isect, shown, listing); changed += neu != nil; neu = neu ?: old;
             put64(out, range(at, @"OFFT").at + 16, blob.length); put64(out, range(at, @"MDSZ").at, neu.length);
             CC_SHA256(neu.bytes, (CC_LONG)neu.length, digest); memcpy((char *)out.mutableBytes + h.at, digest, sizeof digest); [blob appendData:neu];
         }
@@ -641,6 +749,53 @@ NSData *wexLink(NSData *in, NSMutableString *log, NSString *__strong *listing, N
         try {
             Job job; job.log = log;
             return linkLibrary(job, in, listing, changed, count);
+        } catch (const std::exception &e) { [log appendFormat:@"%s\n", e.what()]; }
+    } @catch (NSException *e) { [log appendFormat:@"%@: %@\n", e.name, e.reason]; }
+    return nil;
+}
+NSData *wexLimit(NSData *function, NSString *name, NSUInteger limit, NSData *templateLibrary, NSMutableString *log) {
+    @try {
+        try {
+            Job job; job.log = log; loadLLVM();
+            NSString *text = irOf(parseBitcode(job.context(), function));
+            if (has(text, @"max[-_]work[-_]group[-_]size")) return nil;
+            NSString *at = [NSString stringWithFormat:@"@\"?%@\"?(?![\\w.$])", esc(name)];
+            text = sub(text, at, 0, ^NSString *(NSArray *g) { return @"@wexrt_function"; });
+            NSString *attribute = [NSString stringWithFormat:@" \"max-work-group-size\"=\"%lu\"", (unsigned long)limit];
+            __block int defines = 0, kernels = 0;
+            text = sub(text, @"^(define [^\\n]*@wexrt_function\\([^\\n]*\\)[^\\n{!]*?)((?: ![\\w.]+ !\\d+)* \\{)$", M, ^NSString *(NSArray *g) {
+                defines++; return [NSString stringWithFormat:@"%@%@%@", g[1], attribute, g[2]]; });
+            text = sub(text, @"^(!\\d+ = !\\{[^\\n]*\\)\\* @wexrt_function, [^\\n]*)\\}$", M, ^NSString *(NSArray *g) {
+                kernels++; return [g[1] stringByAppendingString:@", !4000000}"]; });
+            require(defines == 1 && kernels == 1, @"kernel not found in its own bitcode");
+            text = [text stringByAppendingFormat:@"\n!4000000 = !{!\"air.max_work_group_size\", i32 %lu}\n", (unsigned long)limit];
+            NSData *body = written(parseIR(job.context(), text, @"threadgroup limit"), function);
+            NSUInteger count = 0; NSData *out = linkLibrary(job, templateLibrary, NULL, NULL, &count, body);
+            require(count == 1, @"template library holds more than one function");
+            return out;
+        } catch (const std::exception &e) { [log appendFormat:@"%s\n", e.what()]; }
+    } @catch (NSException *e) { [log appendFormat:@"%@: %@\n", e.name, e.reason]; }
+    return nil;
+}
+NSData *wexJoin(NSData *kernel, NSString *name, NSArray<NSArray *> *linked, NSData *templateLibrary, NSMutableString *log) {
+    @try {
+        try {
+            Job job; job.log = log; loadLLVM();
+            NSMutableArray<WexFunction *> *isect = [NSMutableArray new], *shown = [NSMutableArray new];
+            for (NSArray *l in linked) {                    // @[name, bitcode, @(is an intersection function)]
+                NSString *text = irOf(parseBitcode(job.context(), l[1]));
+                if ([l[2] boolValue]) [isect addObject:prepare(text, l[0])];
+                else { WexFunction *f = prepareVisible(text, l[0]); require(f, [l[0] stringByAppendingString:@": unsupported visible function signature"]); [shown addObject:f]; }
+            }
+            NSMutableString *listing = [NSMutableString new];
+            NSData *body = lower(job, kernel, name, isect, shown, listing);
+            require(body, @"nothing to link into the kernel");
+            V module = parseBitcode(job.context(), body); bool named = false;
+            for (const Func &f : functions(module)) if ([f.name isEqualToString:name]) { L.SetValueName2(f.f, "wexrt_function", 14); named = true; break; }
+            require(named, @"kernel not found after linking");
+            NSUInteger count = 0; NSData *out = linkLibrary(job, templateLibrary, NULL, NULL, &count, written(module, body));
+            require(count == 1, @"template library holds more than one function");
+            return out;
         } catch (const std::exception &e) { [log appendFormat:@"%s\n", e.what()]; }
     } @catch (NSException *e) { [log appendFormat:@"%@: %@\n", e.name, e.reason]; }
     return nil;

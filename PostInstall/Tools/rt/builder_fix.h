@@ -4,11 +4,17 @@
 static IMP origData;
 // anything to link at all? Names in a metallib's bitcode are plain bytes, so most libraries are passed over cheaply.
 static BOOL needsLink(NSData *in) {
-    static const char *const marks[] = {"air.intersect", "air.allocate_intersection_query", "air.unpack.unorm.rgb9e5", "air.unpack.unorm.rg11b10f"};
-    for (int i = 0; i < 4; i++) if (memmem(in.bytes, in.length, marks[i], strlen(marks[i]))) return YES;
+    static const char *const marks[] = {
+        "air.intersect", "air.allocate_intersection_query", "air.get_function_pointer_visible_function_table", "air.pack.unorm1x8",
+        "air.pack.unorm2x8", "air.pack.unorm1x16", "air.pack.unorm4x16", "air.pack.snorm1x8",
+        "air.pack.snorm2x8", "air.pack.snorm1x16", "air.pack.snorm4x16", "air.unpack.unorm1x8",
+        "air.unpack.unorm2x8", "air.unpack.unorm1x16", "air.unpack.unorm4x16", "air.unpack.snorm1x8",
+        "air.unpack.snorm2x8", "air.unpack.snorm1x16", "air.unpack.snorm4x16", "air.pack.unorm.rgb9e5",
+        "air.pack.unorm.rg11b10f", "air.unpack.unorm.rgb9e5", "air.unpack.unorm.rg11b10f"};
+    for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (memmem(in.bytes, in.length, marks[i], strlen(marks[i]))) return YES;
     return NO;
 }
-// the linked metallib, or nil when nothing in it uses ray tracing or linking failed
+// the linked metallib, or nil when nothing in it needs linking or linking failed
 #ifdef WEXNATIVE
 #import "wexlink.h"
 static NSData *relink(NSData *in) {
@@ -60,8 +66,50 @@ static void fixBuilderLibrary(Class c) {
     }), method_getTypeEncoding(m));
 }
 #endif
-// The Xe compiler adapter rejects a compute descriptor that sets maxTotalThreadsPerThreadgroup, which Apple's
-// BVH builder does. Retry without it: the builder passes its threadgroup size at dispatch anyway.
+#ifdef WEXNATIVE
+static NSData *bitcodeOf(id<MTLFunction> f) {      // a specialized function's bitcode already has its constants folded in
+    SEL s = NSSelectorFromString(@"bitcodeData");
+    if (![(id)f respondsToSelector:s]) return nil;
+    return (NSData *)((dispatch_data_t (*)(id, SEL))[(id)f methodForSelector:s])(f, s);
+}
+static NSData *emptyLibrary(id<MTLDevice> d) {     // the container wexJoin and wexLimit put their function into
+    static NSData *empty; static dispatch_once_t once;
+    dispatch_once(&once, ^{ id l = [d newLibraryWithSource:@"kernel void wexrt_function() {}" options:nil error:nil]; SEL c = NSSelectorFromString(@"libraryDataContents");
+        if ([l respondsToSelector:c]) empty = ((NSData *(*)(id, SEL))[l methodForSelector:c])(l, c); });
+    return empty;
+}
+static id<MTLFunction> rebuilt(id<MTLDevice> d, NSData *lib, NSString *name, const char *what, NSString *log) {
+    NSError *e = nil;
+    id<MTLFunction> out = lib ? [fromBytes(d, lib, &e) newFunctionWithName:@"wexrt_function"] : nil;
+    if (!out && (log.length || e)) fprintf(stderr, "rtshim: %s not applied to %s: %s\n", what, name.UTF8String, e ? e.localizedDescription.UTF8String : log.UTF8String);
+    return out;
+}
+// the same function with the limit carried in its own bitcode, which the compiler does honour (it then picks a wider SIMD width)
+static id<MTLFunction> limitedFunction(id<MTLDevice> d, id<MTLFunction> f, NSUInteger limit) {
+    NSData *bc = bitcodeOf(f), *empty = emptyLibrary(d);
+    if (!bc.length || !empty) return nil;
+    NSMutableString *log = [NSMutableString new];
+    return rebuilt(d, wexLimit(bc, f.name, limit, empty, log), f.name, "threadgroup limit", log);
+}
+#endif
+// The Xe compiler adapter rejects a compute descriptor that sets maxTotalThreadsPerThreadgroup, which Apple's BVH
+// builder and MetalFX do. First retry without it: often the pipeline reaches the limit anyway. If it does not, move
+// the limit into the function.
+static id retryLimited(id<MTLDevice> d, MTLComputePipelineDescriptor *p, id (^compile)(MTLComputePipelineDescriptor *), NSError **e) {
+    NSUInteger want = p.maxTotalThreadsPerThreadgroup;
+    MTLComputePipelineDescriptor *q = [p copy]; q.maxTotalThreadsPerThreadgroup = 0;
+    if (e) *e = nil;
+    id<MTLComputePipelineState> st = compile(q);
+    if (st && st.maxTotalThreadsPerThreadgroup >= want) return st;
+#ifdef WEXNATIVE
+    if (st) {
+        id<MTLFunction> f = limitedFunction(d, p.computeFunction, want);
+        if (f) { q.computeFunction = f; st = compile(q); if (getenv("RTVERBOSE")) fprintf(stderr, "rtshim: %s rebuilt with its limit %lu: max %lu\n", p.computeFunction.name.UTF8String, (unsigned long)want, (unsigned long)st.maxTotalThreadsPerThreadgroup); }
+    }
+#endif
+    if (getenv("RTVERBOSE") && (!st || st.maxTotalThreadsPerThreadgroup < want)) fprintf(stderr, "rtshim: %s cannot reach %lu threads\n", p.computeFunction.name.UTF8String, (unsigned long)want);
+    return st && st.maxTotalThreadsPerThreadgroup >= want ? st : nil;
+}
 static __attribute__((unused)) void allowBuilderPipelinesOn(Class c) {
 #if defined(RTDIR) || defined(WEXNATIVE)
     fixBuilderLibrary(c);
@@ -73,13 +121,21 @@ static __attribute__((unused)) void allowBuilderPipelinesOn(Class c) {
     class_replaceMethod(c, s, imp_implementationWithBlock(^id(id self, MTLComputePipelineDescriptor *p, NSUInteger opt, id *r, NSError **e) {
         id out = orig(self, s, p, opt, r, e);
         if (out || !p.maxTotalThreadsPerThreadgroup) return out;
-        NSUInteger want = p.maxTotalThreadsPerThreadgroup;
-        MTLComputePipelineDescriptor *q = [p copy]; q.maxTotalThreadsPerThreadgroup = 0;
-        if (e) *e = nil;
-        id<MTLComputePipelineState> st = orig(self, s, q, opt, r, e);
-        if (getenv("RTVERBOSE")) printf("builder pipeline %s: retried without the limit %lu -> %s (max %lu)\n", p.computeFunction.name.UTF8String,
-               (unsigned long)want, st ? "ok" : "FAILED", (unsigned long)st.maxTotalThreadsPerThreadgroup);
-        return st && st.maxTotalThreadsPerThreadgroup >= want ? st : nil;
+        NSError *__autoreleasing *error = e; id __autoreleasing *reflection = r;     // used before this call returns
+        return retryLimited(self, p, ^id(MTLComputePipelineDescriptor *q) { return orig(self, s, q, opt, reflection, error); }, e);
+    }), method_getTypeEncoding(m));
+}
+static __attribute__((unused)) void allowDescriptorLimitOn(Class c) {      // the shorter selector, used by MetalFX
+    SEL s = @selector(newComputePipelineStateWithDescriptor:error:);
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) return;
+    typedef id (*F)(id, SEL, id, NSError **);
+    F orig = (F)method_getImplementation(m);
+    class_replaceMethod(c, s, imp_implementationWithBlock(^id(id self, MTLComputePipelineDescriptor *p, NSError **e) {
+        id out = orig(self, s, p, e);
+        if (out || !p.maxTotalThreadsPerThreadgroup) return out;
+        NSError *__autoreleasing *error = e;
+        return retryLimited(self, p, ^id(MTLComputePipelineDescriptor *q) { return orig(self, s, q, error); }, e);
     }), method_getTypeEncoding(m));
 }
 static __attribute__((unused)) void allowBuilderPipelines(id<MTLDevice> d) { allowBuilderPipelinesOn(object_getClass(d)); }

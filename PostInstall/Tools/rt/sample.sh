@@ -13,7 +13,7 @@ out=$(mktemp -d /tmp/rtsample.XXXXXX)
 trap 'rm -rf "$out"' EXIT
 swiftc -O "$here/dump.swift" -o "$out/dump" || exit 1
 export WEXRT_DISABLE=1      # the installed driver must not link while the shaders are only being compiled to a file
-clang -fobjc-arc -O2 -dynamiclib -framework Metal -framework Foundation "-DRTDIR=\"$here\"" "$here/rtshim.m" -lz -o "$out/rtshim.dylib" || exit 1
+sh "$here/build-shim.sh" "$out/rtshim.dylib" || exit 1
 mkdir -p "$HOME/gpu-snapshots"
 if [ "${1:-}" = app ]; then
     app=$HOME/gpu-tools/RTSample.app

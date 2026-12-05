@@ -2,6 +2,7 @@
 # The native linker (wexlink.mm) against link.py: every test library, Apple's builder library and, when present,
 # Apple's sample, linked by both and compared. Compiles only, nothing is sent to the GPU.
 set -u
+export WEXRT_DISABLE=1      # the libraries must reach the linkers unlinked
 here=$(cd "$(dirname "$0")" && pwd)
 SAMPLE=${SAMPLE:-$HOME/gpu-tools/apple-rt-sample}
 out=${OUT:-$(mktemp -d /tmp/rtnative.XXXXXX)}
@@ -9,11 +10,11 @@ out=${OUT:-$(mktemp -d /tmp/rtnative.XXXXXX)}
 (cd "$here" && xxd -i builtins.ll) > "$out/builtins.inc" || exit 1
 clang++ -std=c++17 -fobjc-arc -O2 -I "$out" -I "$here" -framework Foundation "$here/wexlink.mm" "$here/wexlink_main.mm" -lz -o "$out/wexlink" || exit 1
 swiftc -O "$here/dump.swift" -o "$out/dump" || exit 1
-for c in many query inst box render primdata primgeo motion curve all; do
+for c in many query inst box render primdata primgeo motion curve all vis pack; do
     "$out/dump" "$here/cases/$c.metal" "$out/$c.metallib" >/dev/null || exit 1
 done
 cp /System/Library/Frameworks/Metal.framework/Versions/A/Resources/MTLBVHBuilder.metallib "$out/builder.metallib" || exit 1
-names="many query inst box render primdata primgeo motion curve all builder"
+names="many query inst box render primdata primgeo motion curve all vis pack builder"
 if [ -f "$SAMPLE/Renderer/Shaders.metal" ]; then
     for api in metal2 metal3; do
         python3 -I -c 'import sys; s=open(sys.argv[1]+"/Shaders.metal").read().replace("#include \"ShaderTypes.h\"",open(sys.argv[1]+"/ShaderTypes.h").read()); open(sys.argv[2],"w").write(("#define SUPPORTS_METAL_3 1\n" if sys.argv[3]=="metal3" else "")+s)' "$SAMPLE/Renderer" "$out/$api.metal" $api || exit 1

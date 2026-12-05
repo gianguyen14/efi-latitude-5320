@@ -93,6 +93,97 @@ def one_copy_of_each_constant(text):
         text = re.sub(r'^' + re.escape(m[1]) + r' = [^\n]*\n', '', text, flags=re.M)
         text = re.sub(re.escape(m[1]) + r'(?![\w.])', first[key], text)
     return re.sub(r'^!air\.function_constants = .*$', '!air.function_constants = !{' + ', '.join(keep) + '}', text, flags=re.M)
+# Visible function tables, the same way: a call through a pointer taken from a table becomes a switch over the library's
+# [[visible]] functions with a fitting signature. The pointer is the function id from the table.
+TY = r'(<[^>]+>(?: addrspace\(\d+\))?\**|\[[^\]]+\](?: addrspace\(\d+\))?\**|[%\w.]+(?: addrspace\(\d+\))?\**)'
+ATTR = re.compile(r'^(?:(?:noundef|nonnull|zeroext|signext|nocapture|readonly|writeonly|readnone|noalias|inreg|"[^"]*"|align \d+|dereferenceable(?:_or_null)?\(\d+\))\s+)*')
+VCALL = re.compile(r'^  (?:(%[\w.]+) = )?(?:tail |musttail |notail )?call ((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc) )*)([^@\n]+?) (%[\w.]+)\((.*)\)(?: #\d+)?(?:, ![^\n]*)?$', re.M)
+def typed(s, what):
+    m = re.match(TY, s)
+    if not m: raise Unsupported(what + ': unreadable type in ' + s)
+    rest = s[m.end():].strip()
+    if re.search(r'\b(?:sret|byval)\b', rest): raise Unsupported(what + ': structures passed or returned in memory are not supported')
+    return m[1], ATTR.sub('', rest + ' ').strip()
+def prepare_visible(text, name):
+    """a [[visible]] function's module -> (text to link, description)"""
+    d = re.search(r'^define (.*?) @' + re.escape(name) + r'\((.*?)\)[^()]*\{$', text, re.M)
+    ret = re.search(TY + r'$', d[1])[1]
+    params = [typed(p, name)[0] for p in split_args(d[2])]
+    new = '__wex_user_%08x' % function_id(name)
+    text = re.sub(r'@' + re.escape(name) + r'(?![\w.])', '@' + new, text)
+    text = re.sub(r'^!(?:air\.(?!function_constants)[\w.]+|llvm\.ident) = .*\n', '', text, flags=re.M)
+    return text, dict(name=name, symbol=new, id=function_id(name), ret=ret, params=params)
+def fits_call(f, ret, types):
+    plain = lambda t: re.sub(r'(%[\w.]*?)(?:\.\d+)?(?= |\*|$)', r'\1', t)
+    space = lambda t: re.findall(r'addrspace\(\d+\)', t)[-1:] 
+    if plain(f['ret']) != plain(ret) or len(f['params']) != len(types): return False
+    return all(plain(a) == plain(b) or (a.endswith('*') and b.endswith('*') and space(a) == space(b)) for a, b in zip(f['params'], types))
+def emulate_visible(text, functions, what):
+    """rewrite every call through a function pointer; the [[visible]] functions already linked into the module"""
+    text = one_copy_of_each_constant(text)
+    sigs = []; extra = []; reached = set()
+    def call(m):
+        if m[3].startswith('air_'): return m[0]     # Apple's runtime calling an intersection function table entry
+        ret = re.search(TY + r'$', m[3].split(' (')[0])[1]
+        args = [typed(a, what) for a in split_args(m[5])]
+        types = [a[0] for a in args]
+        fnty = f'{ret} ({", ".join(types)})*'
+        key = (ret, tuple(types))
+        if key not in sigs:
+            sigs.append(key); n = len(sigs) - 1
+            ps = ''.join(f', {t} %a{i}' for i, t in enumerate(types)); void = ret == 'void'
+            cases = []; body = []
+            for f in functions:
+                if not fits_call(f, ret, types): continue
+                j = len(cases); reached.add(f['name'])
+                cases.append(f' i32 {f["id"] - (1 << 32) if f["id"] >= 1 << 31 else f["id"]}, label %c{j}')
+                body.append(f'c{j}:'); pa = []
+                for i, (want, got) in enumerate(zip(f['params'], types)):
+                    if want == got: pa.append(f'{want} %a{i}')
+                    else: body.append(f' %v{j}_{i} = bitcast {got} %a{i} to {want}'); pa.append(f'{want} %v{j}_{i}')
+                invoke = f'call {f["ret"]} @{f["symbol"]}({", ".join(pa)})'
+                body += [' ' + invoke, ' ret void'] if void else [f' %r{j} = {invoke}', f' ret {ret} %r{j}']
+            if not cases: raise Unsupported(f'{what}: no [[visible]] function in this library has the signature {fnty}')
+            extra.append('\n'.join([f'define internal {ret} @__wex_vcall{n}({fnty} %f{ps}) alwaysinline {{', f' %id64 = ptrtoint {fnty} %f to i64',
+                ' %id = trunc i64 %id64 to i32', ' switch i32 %id, label %none [' + ''.join(cases) + ' ]'] + body +
+                ['none:', ' ret void' if void else f' ret {ret} undef', '}']))     # an empty entry: undefined in Metal as well
+        n = sigs.index(key)
+        out = f'{m[1]} = ' if m[1] else ''
+        return f'  {out}call {ret} @__wex_vcall{n}({fnty} {m[4]}{"".join(f", {t} {v}" for t, v in args)})'
+    text = VCALL.sub(call, text)
+    for f in functions: print(what, 'visible function', f['name'], 'reachable' if f['name'] in reached else 'matches no call here')
+    text = as_buffers(own_table_functions(text, extra), 'visible_function_table')
+    i = text.index('\nattributes #') if '\nattributes #' in text else len(text)
+    return text[:i] + '\n' + '\n'.join(extra) + '\n' + text[i:]
+def own_table_functions(text, extra):
+    """the two table builtins, working on the buffer rtshim.m fills"""
+    t = '%struct._visible_function_table_t addrspace(1)*'
+    own = {'air.is_null_visible_function_table': f'define internal i1 @air.is_null_visible_function_table({t} %t) alwaysinline {{\n %c = icmp eq {t} %t, null\n ret i1 %c\n}}',
+           'air.get_function_pointer_visible_function_table': f'''define internal i8* @air.get_function_pointer_visible_function_table({t} %t, i32 %i) alwaysinline {{
+entry:
+ %w = bitcast {t} %t to i32 addrspace(1)*
+ %n = load i32, i32 addrspace(1)* %w, align 4
+ %in = icmp ult i32 %i, %n
+ br i1 %in, label %yes, label %no
+yes:
+ %at = add i32 %i, 64
+ %x = zext i32 %at to i64
+ %p = getelementptr i32, i32 addrspace(1)* %w, i64 %x
+ %id = load i32, i32 addrspace(1)* %p, align 4
+ %wide = zext i32 %id to i64
+ %f = inttoptr i64 %wide to i8*
+ ret i8* %f
+no:
+ ret i8* null
+}}'''}
+    for n, body in own.items():
+        text, found = re.subn(r'^declare [^\n]*@' + re.escape(n) + r'\([^\n]*\n', '', text, flags=re.M)
+        if found: extra.append(body)
+    return text
+def as_buffers(text, kind):
+    """the table argument becomes a plain buffer at the same index"""
+    return re.sub(r'!"air\.' + kind + r'", !"air\.location_index", i32 (\d+), i32 1, !"air\.read(?:_write)?"',
+                  r'!"air.buffer", !"air.location_index", i32 \1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4', text)
 CALL = re.compile(r'^  (%[\w.]+) = (?:tail )?call air_intersection (.+?) (%[\w.]+)\((.*)\)(?: #\d+)?$', re.M)
 def emulate(text, functions, what):
     """rewrite a linked kernel that takes an intersection function table; functions already linked into it"""
@@ -125,30 +216,6 @@ def emulate(text, functions, what):
         n = f['name']
         print(what, 'table function', n, f'reachable from {len(reached[n])} call site(s)' if n in reached else 'NOT callable here (rejects): ' + refused.get(n, 'no call site of its kind'))
     assert 'call air_intersection' not in text, 'a table call was not rewritten in ' + what
-    t = '%struct._visible_function_table_t addrspace(1)*'
-    own = {'air.is_null_visible_function_table': f'define internal i1 @air.is_null_visible_function_table({t} %t) alwaysinline {{\n %c = icmp eq {t} %t, null\n ret i1 %c\n}}',
-           'air.get_function_pointer_visible_function_table': f'''define internal i8* @air.get_function_pointer_visible_function_table({t} %t, i32 %i) alwaysinline {{
-entry:
- %w = bitcast {t} %t to i32 addrspace(1)*
- %n = load i32, i32 addrspace(1)* %w, align 4
- %in = icmp ult i32 %i, %n
- br i1 %in, label %yes, label %no
-yes:
- %at = add i32 %i, 64
- %x = zext i32 %at to i64
- %p = getelementptr i32, i32 addrspace(1)* %w, i64 %x
- %id = load i32, i32 addrspace(1)* %p, align 4
- %wide = zext i32 %id to i64
- %f = inttoptr i64 %wide to i8*
- ret i8* %f
-no:
- ret i8* null
-}}'''}
-    for n, body in own.items():
-        text, found = re.subn(r'^declare [^\n]*@' + re.escape(n) + r'\([^\n]*\n', '', text, flags=re.M)
-        if found: extra.append(body)
-    # the table argument becomes a plain buffer at the same index
-    text = re.sub(r'!"air\.intersection_function_table", !"air\.location_index", i32 (\d+), i32 1, !"air\.read(?:_write)?"',
-                  r'!"air.buffer", !"air.location_index", i32 \1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4', text)
+    text = as_buffers(own_table_functions(text, extra), 'intersection_function_table')
     i = text.index('\nattributes #') if '\nattributes #' in text else len(text)
     return text[:i] + '\n' + '\n'.join(extra) + '\n' + text[i:]

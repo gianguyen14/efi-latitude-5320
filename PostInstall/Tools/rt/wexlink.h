@@ -5,6 +5,14 @@ extern "C" {
 #endif
 // nil when linking failed (the reason is appended to log). *changed = number of functions that needed linking.
 NSData *wexLink(NSData *metallib, NSMutableString *log, NSString *__strong *listing, NSUInteger *changed, NSUInteger *count);
+// Both below return a one-function metallib "wexrt_function"; templateLibrary is a metallib holding only a kernel of that name.
+//
+// wexJoin: a kernel linked with the functions of its pipeline, which may come from other libraries.
+// linked: @[name, bitcode, @(BOOL intersection)] each.
+NSData *wexJoin(NSData *kernel, NSString *name, NSArray<NSArray *> *linked, NSData *templateLibrary, NSMutableString *log);
+// wexLimit: the function with a threadgroup size limit written into its bitcode, in the form
+// [[max_total_threads_per_threadgroup(n)]] compiles to. nil when it cannot be done or the function already carries one.
+NSData *wexLimit(NSData *function, NSString *name, NSUInteger limit, NSData *templateLibrary, NSMutableString *log);
 #ifdef __cplusplus
 }
 #endif

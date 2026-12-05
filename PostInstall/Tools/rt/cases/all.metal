@@ -105,6 +105,16 @@ kernel void ift(primitive_acceleration_structure a [[buffer(0)]], const device R
     bool none = h.type == intersection_type::none;
     out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.geometry_id), 0};
 }
+// the same table from a fragment shader, one pixel per ray
+fragment float4 rift(float4 at [[position]], primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], intersection_function_table<> table [[buffer(3)]]) {
+    uint i = uint(at.y) * 128 + uint(at.x);
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<> x;
+    auto h = x.intersect(r, a, table);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.geometry_id), 0};
+    return float4(0);
+}
 [[intersection(triangle, triangle_data)]] bool cutout(uint prim [[primitive_id]], float2 bary [[barycentric_coord]], float t [[distance]]) {
     return prim % 3 != 0 && bary.x <= 0.4 && t <= 2.5;
 }

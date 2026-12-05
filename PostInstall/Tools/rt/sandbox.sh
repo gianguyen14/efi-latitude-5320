@@ -3,13 +3,18 @@
 # still work there? Compiles and encodes only. The python build of the shim is the control (it should fail).
 #   sh sandbox.sh                compile and encode only (safe)
 #   sh sandbox.sh run [case...]  execute on the GPU inside the sandbox (can hang the GPU, save your work)
+#   sh sandbox.sh system [case...]  nothing inserted: sandbox and hardened runtime against the installed driver
+#                                   copy (-wexrt, 3 minutes after boot); compiles and encodes only
 # Creates ~/Library/Containers/dev.wex.rtsandboxtest.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d /private/tmp/rtsbx.XXXXXX)
 trap 'rm -rf "$out"' EXIT
-sh "$here/build-shim.sh" "$out/native.dylib" native || exit 1
-sh "$here/build-shim.sh" "$out/python.dylib" || exit 1
+system=; if [ "${1:-}" = system ]; then system=1; shift; fi
+if [ -z "$system" ]; then
+    sh "$here/build-shim.sh" "$out/native.dylib" native || exit 1
+    sh "$here/build-shim.sh" "$out/python.dylib" || exit 1
+fi
 cat > "$out/probe.c" <<'C'
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,18 +40,22 @@ cat > "$out/ent.plist" <<P
 P
 clang -c "$out/probe.c" -o "$out/probe.o" || exit 1
 clang -fobjc-arc -O2 -DPLAIN -framework Metal -framework Foundation "$here/rt_cases.m" "$out/probe.o" -Wl,-sectcreate,__TEXT,__info_plist,"$out/Info.plist" -o "$out/program" || exit 1
+if [ -n "$system" ]; then      # no leave to insert libraries or to load unvalidated ones
+    for k in allow-dyld-environment-variables disable-library-validation; do sed -i '' "/$k/d" "$out/ent.plist"; done
+fi
 codesign -f -s - -o runtime --entitlements "$out/ent.plist" "$out/program" || exit 1
 cp "$here/cases/all.metal" "$out/all.metal"
-mode=; if [ "${1:-}" = run ]; then mode=run; shift; fi
-[ $# -gt 0 ] || set -- many query inst refit compact box render primdata primgeo primrefit motion curve ift alpha
+mode=; if [ -z "$system" ] && [ "${1:-}" = run ]; then mode=run; shift; fi
+[ $# -gt 0 ] || set -- many query inst refit compact box render primdata primgeo primrefit motion curve ift alpha rift
 failed=0
 for c in "$@"; do
-    RTVERBOSE=1 DYLD_INSERT_LIBRARIES="$out/native.dylib" "$out/program" "$out/all.metal" $c $mode > "$out/$c.run" 2>&1; rc=$?
+    if [ -n "$system" ]; then RTVERBOSE=1 "$out/program" "$out/all.metal" $c > "$out/$c.run" 2>&1; rc=$?
+    else WEXRT_DISABLE=1 RTVERBOSE=1 DYLD_INSERT_LIBRARIES="$out/native.dylib" "$out/program" "$out/all.metal" $c $mode > "$out/$c.run" 2>&1; rc=$?; fi
     grep -v '^build' "$out/$c.run"
     grep -q 'rtshim: linked in this process, [1-9]' "$out/$c.run" && ! grep -q 'LEFT AS SHIPPED\|linking failed' "$out/$c.run" || { echo "$c: linking did not happen"; failed=1; }
     [ $rc -eq 0 ] || { echo "$c: exit $rc"; failed=1; [ -n "$mode" ] && { echo "stopping after the first failure"; exit 1; }; }
 done
-[ -n "$mode" ] && exit $failed
+[ -n "$mode$system" ] && exit $failed
 echo "control, shim that needs python:"
-RTVERBOSE=1 DYLD_INSERT_LIBRARIES="$out/python.dylib" "$out/program" "$out/all.metal" many 2>&1 | grep -v "^builder pipeline"
+WEXRT_DISABLE=1 RTVERBOSE=1 DYLD_INSERT_LIBRARIES="$out/python.dylib" "$out/program" "$out/all.metal" many 2>&1 | grep -v "^builder pipeline"
 exit $failed

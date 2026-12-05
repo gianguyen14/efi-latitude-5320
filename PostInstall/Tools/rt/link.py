@@ -2,7 +2,7 @@ import sys,struct,hashlib,re; sys.path.insert(0, sys.argv[1]); from llvm import 
 import tables
 # argv: <this directory> <path without .metallib>. Links every function of the library that uses ray tracing
 # or one of the builtins in builtins.ll, and works around one miscompiled store (fix_table_store).
-mem=dict(members(RTLIB)); ctx=user=None; listing=[]; ISECT=[]
+mem=dict(members(RTLIB)); ctx=user=None; listing=[]; ISECT=[]; VISIBLE=[]
 BUILTINS=open(sys.argv[1]+'/builtins.ll').read(); MISSING=set(re.findall(r'^define [^@\n]*@(air\.[\w.]+)\(', BUILTINS, re.M))
 SetLinkage=fn('LLVMSetLinkage',None,V,C.c_int)
 Verify=fn('LLVMVerifyModule',C.c_int,V,C.c_int,C.POINTER(C.c_char_p))
@@ -75,6 +75,13 @@ def lower(old, name):
     original={n for f,n,dc in funcs(user) if not dc}
     text,table=fix_table_store(ir(user),name)
     if table: ctx=ContextCreate(); user=parse_ir(ctx,text,'table store')
+    # kernels that call through a visible function table get the library's visible functions linked in
+    visible=bool(VISIBLE) and '!"air.visible_function_table"' in ir(user)
+    if visible:
+        for text,_ in VISIBLE: link(user, parse_ir(ctx,text,'visible function'), 'visible function')
+        try: text=tables.emulate_visible(ir(user), [f for _,f in VISIBLE], name)
+        except tables.Unsupported as e: sys.exit(str(e))
+        ctx=ContextCreate(); user=parse_ir(ctx,text,'visible function table')
     ren={}; need_members=[]
     for f,n,decl in list(funcs(user)):
         if not (decl and n.startswith('air.') and 'intersect' in n): continue
@@ -85,8 +92,8 @@ def lower(old, name):
             sys.exit('no implementation in the runtime library for '+n)
         thunk='__wex_adapt_'+new; SetName(f,thunk.encode(),len(thunk)); ren[n]=(thunk,new,special)
     missing=[n for f,n,dc in funcs(user) if dc and n in MISSING]
-    if not ren and not missing and not table: return None
-    print(name,'lowered',list(ren)+missing+['primitive data table store']*table)
+    if not ren and not missing and not table and not visible: return None
+    print(name,'lowered',list(ren)+missing+['primitive data table store']*table+['visible function table']*visible)
     for n,(thunk,new,special) in ren.items():
         u=ir(user); uret,uargs=signature(u,thunk)
         if special and special[1]:                       # deallocate: the query lives on the stack
@@ -173,6 +180,11 @@ def body_of(at):
 for at in entries:                       # intersection functions, for kernels that call them through a table
     if b[at[b'TYPE'][0]]==6:
         ISECT.append(tables.prepare(ir(parse(ContextCreate(),bitcode(body_of(at)))), b[at[b'NAME'][0]:sum(at[b'NAME'])-1].decode()))
+for at in entries:                       # [[visible]] functions, for kernels that call them through a table
+    if b[at[b'TYPE'][0]]==4:
+        n=b[at[b'NAME'][0]:sum(at[b'NAME'])-1].decode()
+        try: VISIBLE.append(tables.prepare_visible(ir(parse(ContextCreate(),bitcode(body_of(at)))), n))
+        except tables.Unsupported as e: print(n,'visible function left out:',e)
 for at in entries:
     name=b[at[b'NAME'][0]:sum(at[b'NAME'])-1].decode()
     off=struct.unpack_from('<Q',b,at[b'OFFT'][0]+16)[0]; length=struct.unpack_from('<Q',b,at[b'MDSZ'][0])[0]

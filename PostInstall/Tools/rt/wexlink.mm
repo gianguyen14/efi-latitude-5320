@@ -678,6 +678,79 @@ static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction 
     return written(user, old);
 }
 
+// ---- dynamic libraries, linked statically (see dylib.m). A function that calls into one carries three tables:
+// air.dyld_str_table (install names), air.dyld_flat_table (the symbols it needs) and air.dyld_lib_table.
+static NSString *withoutDyld(NSString *text, NSMutableOrderedSet *names, NSMutableOrderedSet *symbols) {
+    NSArray *flat = search(text, @"^@air\\.dyld_flat_table = .*?global \\[(\\d+) x i8\\*\\] (.*), section [^\\n]*$", M);
+    if (flat) {                                        // a function that takes nothing still names the libraries
+        NSArray *wanted = findall(flat[2], @"@([\\w.$]+)");
+        require((NSInteger)wanted.count == [flat[1] integerValue], @"unreadable dynamic library symbol table");
+        [symbols addObjectsFromArray:wanted];
+        NSArray *strings = need(text, @"^@air\\.dyld_str_table = .*?global \\[\\d+ x i8\\] c\"(.*)\", section [^\\n]*$", M, @"unreadable dynamic library name table");
+        // the names are not separated: air.dyld_lib_table holds {offset, length} of each
+        NSString *table = sub(strings[1], @"\\\\([0-9A-F]{2})", 0, ^(NSArray<NSString *> *g) { return [NSString stringWithFormat:@"%c", (char)strtol([g[1] UTF8String], NULL, 16)]; });
+        NSArray *spans = findall(need(text, @"^@air\\.dyld_lib_table = ([^\\n]*)", M, @"no dynamic library table")[1], @"\\{ i32 \\d+, i32 \\d+ \\}");
+        require(spans.count, @"unreadable dynamic library table");
+        for (NSString *x in spans) {
+            NSArray *v = findall(x, @"i32 (\\d+)"); NSUInteger at = [v[0] integerValue], length = [v[1] integerValue];
+            require(length && at + length <= table.length, @"dynamic library name out of range");
+            [names addObject:[table substringWithRange:NSMakeRange(at, length)]];
+        }
+    }
+    text = drop(text, @"^@air\\.dyld_\\w+ = .*\\n", M);
+    return sub(text, @"^@llvm\\.used = appending global \\[\\d+ x i8\\*\\] \\[(.*)\\], section \"llvm\\.metadata\"\\n", M, ^NSString *(NSArray<NSString *> *g) {
+        NSMutableArray *kept = [NSMutableArray new];
+        for (NSString *e in splitArgs(g[1])) if (!has(e, @"@air.dyld_")) [kept addObject:e];
+        return kept.count ? [NSString stringWithFormat:@"@llvm.used = appending global [%lu x i8*] [%@], section \"llvm.metadata\"\n", kept.count, join(kept, @", ")] : @"";
+    });
+}
+static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut, NSData *replacement = nil,
+                           NSMutableDictionary *collect = nil, NSData *(^dylib)(NSString *) = nil);
+static bool defines(V module, NSString *name) {
+    for (const Func &f : functions(module)) if ([f.name isEqualToString:name]) return !f.declaration;
+    return search(irOf(module), [NSString stringWithFormat:@"^@%@ = (?!external)", esc(name)], M) != nil;
+}
+// the function's bitcode with what it takes from dynamic libraries linked in, or nil when it takes nothing
+static NSData *statically(Job &job, NSData *old, NSString *name, NSData *(^dylib)(NSString *)) {
+    V ctx = job.context(), user = parseBitcode(ctx, old);
+    NSString *text = irOf(user);
+    if (!has(text, @"@air.dyld_")) return nil;
+    NSMutableSet *original = [NSMutableSet new];
+    for (const Func &f : functions(user)) if (!f.declaration) [original addObject:f.name];
+    NSMutableOrderedSet *names = [NSMutableOrderedSet new], *symbols = [NSMutableOrderedSet new];
+    user = parseIR(ctx, withoutDyld(text, names, symbols), @"dynamic library tables");
+    NSMutableDictionary<NSString *, NSData *> *exports = [NSMutableDictionary new];
+    NSUInteger loaded = 0;
+    for (;;) {
+        for (; loaded < names.count; loaded++) {
+            NSData *data = dylib(names[loaded]);
+            require(data, [@"dynamic library not available: " stringByAppendingString:names[loaded]]);
+            NSMutableDictionary *its = [NSMutableDictionary new];
+            linkLibrary(job, data, NULL, NULL, NULL, nil, its);
+            for (NSString *k in its) if (!exports[k]) exports[k] = its[k];
+        }
+        NSString *next = nil;
+        for (const Func &f : functions(user)) if (f.declaration && [symbols containsObject:f.name] && exports[f.name]) { next = f.name; break; }
+        if (!next) break;
+        NSString *d = withoutDyld(irOf(parseBitcode(ctx, exports[next])), names, symbols);
+        d = drop(d, @"^!(?:air\\.(?!function_constants)[\\w.]+|llvm\\.ident) = .*\\n", M);
+        linkInto(job, user, parseIR(ctx, d, next), next);
+        require(defines(user, next), [@"the dynamic library does not define " stringByAppendingString:next]);
+    }
+    // a call left without a body compiles and creates a pipeline, and then jumps nowhere on the GPU
+    for (NSString *s in symbols) require(defines(user, s), [NSString stringWithFormat:@"%@: unresolved dynamic library symbol %@", name, s]);
+    for (const Func &f : functions(user)) require(!f.declaration || [f.name hasPrefix:@"air."] || [f.name hasPrefix:@"llvm."] || [f.name hasPrefix:@"__air_"], [NSString stringWithFormat:@"%@: unresolved function %@", name, f.name]);
+    for (const Func &f : functions(user)) if (!f.declaration && ![original containsObject:f.name]) L.SetLinkage(f.f, 8);
+    V options = L.CreatePassBuilderOptions();
+    V error = L.RunPasses(user, "always-inline", nullptr, options); L.DisposePassBuilderOptions(options);
+    if (error) fail([NSString stringWithFormat:@"inline: %s", L.GetErrorMessage(error)]);
+    char *message = nullptr;
+    if (L.VerifyModule(user, 2, &message)) fail([NSString stringWithFormat:@"%@: linked module does not verify: %s", name, message]);
+    if (message) L.DisposeMessage(message);
+    [job.log appendFormat:@"%@ linked statically with ['%@']\n", name, join(symbols.array, @"', '")];
+    return written(user, old);
+}
+
 // metallib: header, function list (per function: NAME, HASH, OFFT, MDSZ ... ENDT), metadata, bitcode, tail sections
 struct Range { size_t at, length; };
 static uint64_t u64(NSData *b, size_t at) { require(at + 8 <= b.length, @"metallib out of range"); uint64_t v; memcpy(&v, (const char *)b.bytes + at, 8); return v; }
@@ -685,7 +758,8 @@ static uint32_t u32(NSData *b, size_t at) { require(at + 4 <= b.length, @"metall
 static void put64(NSMutableData *b, size_t at, uint64_t v) { require(at + 8 <= b.length, @"metallib out of range"); memcpy((char *)b.mutableBytes + at, &v, 8); }
 static NSData *slice(NSData *b, size_t at, size_t length) { require(at <= b.length && length <= b.length - at, @"metallib out of range"); return [b subdataWithRange:NSMakeRange(at, length)]; }
 
-static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut, NSData *replacement = nil) {
+static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut, NSData *replacement,
+                           NSMutableDictionary *collect, NSData *(^dylib)(NSString *)) {
     require(b.length >= 88 && !memcmp(b.bytes, "MTLB", 4), @"not a metallib");
     loadLLVM();
     uint64_t size = u64(b, 0x10), flo = u64(b, 0x18), pubo = u64(b, 0x28), bco = u64(b, 0x48), bcs = u64(b, 0x50);
@@ -707,13 +781,14 @@ static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, 
     auto range = [](NSDictionary *at, NSString *key) { Range r; NSValue *v = at[key]; require(v, [@"metallib entry without " stringByAppendingString:key]); [v getValue:&r size:sizeof r]; return r; };
     auto nameOf = [&](NSDictionary *at) { Range r = range(at, @"NAME"); return [[NSString alloc] initWithBytes:p0 + r.at length:r.length ? r.length - 1 : 0 encoding:NSUTF8StringEncoding]; };
     auto bodyOf = [&](NSDictionary *at) { return slice(b, bco + u64(b, range(at, @"OFFT").at + 16), u64(b, range(at, @"MDSZ").at)); };
+    if (collect) { for (auto at : entries) collect[nameOf(at)] = bodyOf(at); return nil; }
     NSMutableArray<WexFunction *> *isect = [NSMutableArray new];
-    for (auto at : entries) {                       // intersection functions, for kernels that call them through a table
+    if (!dylib) for (auto at : entries) {           // intersection functions, for kernels that call them through a table
         Range t = range(at, @"TYPE");
         if (p0[t.at] == 6) [isect addObject:prepare(irOf(parseBitcode(job.context(), bodyOf(at))), nameOf(at))];
     }
     NSMutableArray<WexFunction *> *shown = [NSMutableArray new];
-    for (auto at : entries) {                       // [[visible]] functions, for kernels that call them through a table
+    if (!dylib) for (auto at : entries) {           // [[visible]] functions, for kernels that call them through a table
         if (p0[range(at, @"TYPE").at] != 4) continue;
         WexFunction *f = prepareVisible(irOf(parseBitcode(job.context(), bodyOf(at))), nameOf(at));
         if (f) [shown addObject:f]; else [job.log appendFormat:@"%@ visible function left out: unsupported signature\n", nameOf(at)];
@@ -726,14 +801,14 @@ static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, 
             unsigned char digest[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(old.bytes, (CC_LONG)old.length, digest);
             require(h.length == sizeof digest && !memcmp(p0 + h.at, digest, sizeof digest), [@"unexpected metallib layout at " stringByAppendingString:name]);
             Job one; one.log = job.log;
-            NSData *neu = replacement ?: lower(one, old, name, isect, shown, listing); changed += neu != nil; neu = neu ?: old;
+            NSData *neu = replacement ?: dylib ? statically(one, old, name, dylib) : lower(one, old, name, isect, shown, listing); changed += neu != nil; neu = neu ?: old;
             put64(out, range(at, @"OFFT").at + 16, blob.length); put64(out, range(at, @"MDSZ").at, neu.length);
             CC_SHA256(neu.bytes, (CC_LONG)neu.length, digest); memcpy((char *)out.mutableBytes + h.at, digest, sizeof digest); [blob appendData:neu];
         }
     }
     int64_t delta = (int64_t)blob.length - (int64_t)bcs;
     put64(out, 0x10, size + delta); put64(out, 0x50, blob.length);
-    for (const char *tag : {"HDYN", "RLST"}) {
+    for (const char *tag : {"HDYN", "ILST", "RLST"}) {        // sections after the bitcode; ILST: symbols imported from dynamic libraries
         require(flo <= pubo && pubo <= out.length, @"metallib out of range");
         const char *f = (const char *)memmem((const char *)out.bytes + flo, pubo - flo, tag, 4);
         if (f) { size_t i = f - (const char *)out.bytes; put64(out, i + 6, u64(out, i + 6) + delta); }
@@ -743,6 +818,15 @@ static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, 
     if (changedOut) *changedOut = changed;
     if (countOut) *countOut = entries.size();
     return out;
+}
+NSData *wexStatic(NSData *library, NSData *(^dylib)(NSString *installName), NSMutableString *log, NSUInteger *changed) {
+    @try {
+        try {
+            Job job; job.log = log;
+            return linkLibrary(job, library, NULL, changed, NULL, nil, nil, dylib);
+        } catch (const std::exception &e) { [log appendFormat:@"%s\n", e.what()]; }
+    } @catch (NSException *e) { [log appendFormat:@"%@: %@\n", e.name, e.reason]; }
+    return nil;
 }
 NSData *wexLink(NSData *in, NSMutableString *log, NSString *__strong *listing, NSUInteger *changed, NSUInteger *count) {
     @try {

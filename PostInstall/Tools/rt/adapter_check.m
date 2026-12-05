@@ -39,12 +39,15 @@ static id<MTLFunction> function(id<MTLDevice> d, BOOL fine) {
 typedef void *(*Create)(const void *);
 typedef int (*Build)(void *, const void *, size_t, int, const void *, size_t, void **, size_t *, void **, void **, void **, void **, const char **);
 static Build build;
-static const char *compile(void *compiler, NSData *code) {          // NULL when it compiled
+static const char *request(void *compiler, const void *state, size_t stateSize, int flags, NSData *code) {          // NULL when it compiled
+    void *reply = NULL, *unused[4] = {0}; size_t size = 0; const char *error = NULL;
+    int failed = build(compiler, state, stateSize, flags, code.bytes, code.length, &reply, &size, &unused[0], &unused[1], &unused[2], &unused[3], &error);
+    return failed ? (error ?: "failed") : NULL;
+}
+static const char *compile(void *compiler, NSData *code) {
     uint8_t state[0xd8] = {3};                                         // a compute request with default state
     state[0xd7] = 1;
-    void *reply = NULL, *unused[4] = {0}; size_t size = 0; const char *error = NULL;
-    int failed = build(compiler, state, sizeof state, 0, code.bytes, code.length, &reply, &size, &unused[0], &unused[1], &unused[2], &unused[3], &error);
-    return failed ? (error ?: "failed") : NULL;
+    return request(compiler, state, sizeof state, 0, code);
 }
 static NSData *bitcode(id<MTLFunction> f) {
     SEL s = NSSelectorFromString(@"bitcodeData");
@@ -64,6 +67,11 @@ static int direct(const char *directory) {
     int wrong = 0;
     for (int i = 0; i < 300; i++) wrong += !compile(c, bad) + !!compile(c, good);
     printf("300 more bad/good pairs on the same compiler, unexpected results: %d\n", wrong);
+    // mesh emulation sends no compute state at all; anything else that is not a whole state stays rejected
+    uint8_t state[0xd8] = {3}; state[0xd7] = 1;
+    const char *empty = request(c, state, 0, 0, good), *flagged = request(c, state, 0, 1, good), *half = request(c, state, 8, 0, good);
+    printf("empty compute state: %s\nempty with flags: %s\n8 byte state: %s\n", empty ?: "ok", flagged ?: "ok", half ?: "ok");
+    wrong += !!empty + !flagged + !half;
     uint32_t unsupported[32] = {0x20};                                 // creation must still fail, and stay failed
     void *dead = create(unsupported);
     const char *why = compile(dead, good);
@@ -81,6 +89,17 @@ static int service(const char *adapter) {
         printf("%-5s %s\n", fine[i] ? "good" : "bad", p ? "ok" : e.localizedDescription.UTF8String);
         unexpected += (p != nil) != fine[i];
     }
+    NSError *e = nil;
+    NSString *mesh = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
+        "[[mesh]] void m(metal::mesh<V, void, 3, 1, topology::triangle> out) { out.set_primitive_count(0); }\n"
+        "fragment float4 f() { return %u; }", arc4random() % 100000];
+    id<MTLLibrary> l = [d newLibraryWithSource:mesh options:nil error:&e];
+    MTLMeshRenderPipelineDescriptor *r = [MTLMeshRenderPipelineDescriptor new];
+    r.meshFunction = [l newFunctionWithName:@"m"]; r.fragmentFunction = [l newFunctionWithName:@"f"];
+    r.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id s = l ? [d newRenderPipelineStateWithMeshDescriptor:r options:0 reflection:nil error:&e] : nil;
+    printf("mesh  %s\n", s ? "ok" : e.localizedDescription.UTF8String);
+    unexpected += !s;
     printf("unexpected results: %d\n", unexpected);
     return unexpected != 0;
 }

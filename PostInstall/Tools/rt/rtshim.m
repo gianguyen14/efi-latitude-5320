@@ -230,7 +230,14 @@ static void functionTables(id<MTLDevice> d) {
 static void tablesOnce(id<MTLDevice> d) {   // needs a working device and compiles a probe: only for ray tracing programs
     static dispatch_once_t once; dispatch_once(&once, ^{ functionTables(d); });
 }
-static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib) {
+#ifdef WEXNATIVE
+#import "wexlink.h"
+#include "dylib.h"
+#endif
+static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib, NSError **error) {
+#ifdef WEXNATIVE
+    lib = withDylibs(device, lib, error);
+#endif
     SEL s = NSSelectorFromString(@"libraryDataContents");
     if (!lib || ![(id)lib respondsToSelector:s]) return lib;
     NSData *in = ((NSData *(*)(id, SEL))[(id)lib methodForSelector:s])(lib, s);
@@ -253,11 +260,15 @@ static BOOL mayNeedLinking(NSString *source) {   // ray tracing, visible tables,
                           @"rgba16unorm", @"rgba16snorm", @"rg11b10f", @"rgb9e5"]) if ([source containsString:w]) return YES;
     return NO;
 }
+#ifdef WEXDRIVER
+void wexMeshInstall(Class c);                              // meshdraw.m
+#endif
 static void install(Class c) {
     allowBuilderPipelinesOn(c);
     allowDescriptorLimitOn(c);
 #ifdef WEXNATIVE
     trackFunctions();
+    dynamicLibraries(c);
 #endif
     replace(c, @selector(supportsRaytracing), ^BOOL(id self) { return YES; });
     replace(c, @selector(supportsRaytracingFromRender), ^BOOL(id self) { return YES; });
@@ -265,35 +276,36 @@ static void install(Class c) {
     origData = method_getImplementation(class_getInstanceMethod(c, data));
     replace(c, data, ^id(id self, dispatch_data_t in, NSError **e) {
         id lib = ((id (*)(id, SEL, dispatch_data_t, NSError **))origData)(self, data, in, e);
-        return lib ? relinked(self, lib) : nil;
+        return lib ? relinked(self, lib, e) : nil;
     });
     SEL src = @selector(newLibraryWithSource:options:error:);
     __block IMP osrc = replace(c, src, ^id(id self, NSString *s, MTLCompileOptions *o, NSError **e) {
         id lib = ((id (*)(id, SEL, id, id, NSError **))osrc)(self, src, s, o, e);
-        return lib && mayNeedLinking(s) ? relinked(self, lib) : lib;
+        return lib && (mayNeedLinking(s) || o.libraries.count) ? relinked(self, lib, e) : lib;
     });
     SEL later = @selector(newLibraryWithSource:options:completionHandler:);
     __block IMP olater = replace(c, later, ^void(id self, NSString *s, MTLCompileOptions *o, MTLNewLibraryCompletionHandler h) {
         ((void (*)(id, SEL, id, id, MTLNewLibraryCompletionHandler))olater)(self, later, s, o, ^(id<MTLLibrary> lib, NSError *e) {
-            h(lib && mayNeedLinking(s) ? relinked(self, lib) : lib, e);
+            NSError *bad = nil; id out = lib && (mayNeedLinking(s) || o.libraries.count) ? relinked(self, lib, &bad) : lib;
+            h(out, bad ?: e);
         });
     });
     SEL url = @selector(newLibraryWithURL:error:);
     __block IMP ourl = replace(c, url, ^id(id self, NSURL *u, NSError **e) {
         id lib = ((id (*)(id, SEL, id, NSError **))ourl)(self, url, u, e);
-        return lib && ![u.path hasPrefix:@"/System/"] ? relinked(self, lib) : lib;
+        return lib && ![u.path hasPrefix:@"/System/"] ? relinked(self, lib, e) : lib;
     });
     SEL def = @selector(newDefaultLibrary);
-    __block IMP odef = replace(c, def, ^id(id self) { return relinked(self, ((id (*)(id, SEL))odef)(self, def)); });
+    __block IMP odef = replace(c, def, ^id(id self) { return relinked(self, ((id (*)(id, SEL))odef)(self, def), NULL); });
     SEL file = @selector(newLibraryWithFile:error:);
     __block IMP ofile = replace(c, file, ^id(id self, NSString *p, NSError **e) {
         id lib = ((id (*)(id, SEL, id, NSError **))ofile)(self, file, p, e);
-        return lib && ![p hasPrefix:@"/System/"] ? relinked(self, lib) : lib;
+        return lib && ![p hasPrefix:@"/System/"] ? relinked(self, lib, e) : lib;
     });
     SEL bundle = @selector(newDefaultLibraryWithBundle:error:);
     __block IMP obundle = replace(c, bundle, ^id(id self, NSBundle *b, NSError **e) {
         id lib = ((id (*)(id, SEL, id, NSError **))obundle)(self, bundle, b, e);
-        return lib && ![b.bundlePath hasPrefix:@"/System/"] ? relinked(self, lib) : lib;
+        return lib && ![b.bundlePath hasPrefix:@"/System/"] ? relinked(self, lib, e) : lib;
     });
 }
 #ifdef WEXDRIVER
@@ -304,6 +316,7 @@ __attribute__((constructor)) static void start(void) { @autoreleasepool {
     Class c = NSClassFromString(@"MTLIGAccelDevice");
     if (!c) { fprintf(stderr, "wexrt: no MTLIGAccelDevice, ray tracing left off\n"); return; }
     install(c);
+    wexMeshInstall(c);
     if (getenv("RTVERBOSE")) fprintf(stderr, "wexrt: ray tracing added to %s\n", class_getImageName(c));
 }}
 #else

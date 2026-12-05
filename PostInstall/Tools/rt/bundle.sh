@@ -1,5 +1,5 @@
 #!/bin/sh
-# A second copy of the TGL Metal driver bundle with the ray tracing shim and the native linker inside it.
+# A second copy of the TGL Metal driver bundle with the ray tracing shim, the native linker, dynamic libraries and mesh draws inside it.
 #   sh bundle.sh [output directory]      default ~/gpu-tools/wexrt; builds there, installs nothing
 # The installed driver is only read. The copy keeps the bundle's name (impostor.dylib checks it) and leaves the main
 # executable byte for byte (WhateverXe patches its pages); only impostor.dylib is replaced by the shim, which
@@ -19,7 +19,8 @@ codesign -f -s - "$macos/impostor_xe.dylib" || exit 1
 (cd "$here" && xxd -i builtins.ll) > "$tmp/builtins.inc" || exit 1
 clang++ -std=c++17 -fobjc-arc -O2 -I "$tmp" -I "$here" -c "$here/wexlink.mm" -o "$tmp/wexlink.o" || exit 1
 clang -fobjc-arc -O2 -DWEXNATIVE -DWEXDRIVER -I "$here" -c "$here/rtshim.m" -o "$tmp/rtshim.o" || exit 1
-clang++ -dynamiclib -install_name @loader_path/impostor.dylib -framework Metal -framework Foundation -lz "$tmp/rtshim.o" "$tmp/wexlink.o" \
+clang -fobjc-arc -O2 -Wall -c "$here/meshdraw.m" -o "$tmp/meshdraw.o" || exit 1
+clang++ -dynamiclib -install_name @loader_path/impostor.dylib -framework Metal -framework Foundation -lz "$tmp/rtshim.o" "$tmp/wexlink.o" "$tmp/meshdraw.o" \
     -Wl,-reexport_library,"$macos/impostor_xe.dylib" -o "$macos/impostor.dylib" || exit 1
 codesign -f -s - "$macos/impostor.dylib" || exit 1
 cmp "$src/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver" "$macos/AppleIntelTGLGraphicsMTLDriver" || { echo "STOP: main executable changed"; exit 1; }

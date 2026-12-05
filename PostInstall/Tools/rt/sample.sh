@@ -10,7 +10,7 @@ SAMPLE=${SAMPLE:-$HOME/gpu-tools/apple-rt-sample}
 out=$(mktemp -d /tmp/rtsample.XXXXXX)
 trap 'rm -rf "$out"' EXIT
 swiftc -O "$here/dump.swift" -o "$out/dump" || exit 1
-clang -fobjc-arc -O2 -dynamiclib -framework Metal -framework Foundation "-DRTDIR=\"$here\"" "$here/rtshim.m" -o "$out/rtshim.dylib" || exit 1
+clang -fobjc-arc -O2 -dynamiclib -framework Metal -framework Foundation "-DRTDIR=\"$here\"" "$here/rtshim.m" -lz -o "$out/rtshim.dylib" || exit 1
 mkdir -p "$HOME/gpu-snapshots"
 for api in metal2 metal3; do
     def=; [ $api = metal3 ] && def=-DSUPPORTS_METAL_3=1
@@ -20,7 +20,10 @@ for api in metal2 metal3; do
     "$out/dump" "$out/$api/s.metal" "$out/$api/default.metallib" >/dev/null || exit 1
     clang++ -fobjc-arc -O2 -std=c++17 -w $def -I "$SAMPLE/Renderer" "$here/sample_main.mm" "$SAMPLE/Renderer/Renderer.mm" "$SAMPLE/Renderer/Scene.mm" "$SAMPLE/Renderer/Transforms.mm" \
         -framework Cocoa -framework Metal -framework MetalKit -framework ImageIO -framework QuartzCore -o "$out/$api/sample" || exit 1
-    arg=check; [ "${1:-}" = run ] && arg="$HOME/gpu-snapshots/rt-sample-$api.png"
-    echo "== $api"
-    DYLD_INSERT_LIBRARIES="$out/rtshim.dylib" "$out/$api/sample" "$arg" || { echo "$api: exit $?, stopping"; exit 1; }
+    for spheres in 0 1; do      # without and with the sample's custom sphere intersection function
+        name=$api; [ $spheres = 1 ] && name=$api-spheres
+        arg=check; [ "${1:-}" = run ] && arg="$HOME/gpu-snapshots/rt-sample-$name.png"
+        echo "== $name"
+        SPHERES=$spheres DYLD_INSERT_LIBRARIES="$out/rtshim.dylib" "$out/$api/sample" "$arg" || { echo "$name: exit $?, stopping"; exit 1; }
+    done
 done

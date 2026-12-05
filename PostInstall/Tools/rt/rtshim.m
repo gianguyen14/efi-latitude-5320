@@ -4,26 +4,85 @@
 // create its pipelines. Does not reach programs protected against library insertion or sandboxed ones.
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
+#import <zlib.h>
 #import "builder_fix.h"
 static IMP replace(Class c, SEL s, id block) {
     Method m = class_getInstanceMethod(c, s);
     return m ? method_setImplementation(m, imp_implementationWithBlock(block)) : NULL;
 }
-// The Intel encoders have no function table setters (no function pointers), yet programs bind an empty table.
-// Accept nil; a real table cannot work here, so say so instead of continuing.
-static void acceptEmptyTables(id<MTLDevice> d) {
+// Intersection function tables without function pointers (see tables.py): the table is a buffer holding function ids
+// and the buffers bound to it, the functions are linked into the pipeline's kernel, so pipelines need no linking.
+static uint32_t functionId(NSString *name) { return (uint32_t)crc32(0, (const Bytef *)name.UTF8String, (uInt)strlen(name.UTF8String)); }
+@interface WexHandle : NSObject
+@property(nonatomic, copy) NSString *name; @property(nonatomic) MTLFunctionType functionType; @property(nonatomic, strong) id<MTLDevice> device;
+@end
+@implementation WexHandle
+@end
+@interface WexTable : NSObject
+@property(nonatomic, strong) id<MTLBuffer> buffer; @property(nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLBuffer>> *bound;
+@property(nonatomic) NSUInteger functionCount; @property(nonatomic, copy) NSString *label; @property(nonatomic, strong) id<MTLDevice> device;
+@end
+@implementation WexTable
+- (void)put:(uint32_t)fid at:(NSUInteger)i { NSAssert(i < self.functionCount, @"table index out of range"); ((uint32_t *)self.buffer.contents)[64 + i] = fid; }
+- (void)setFunction:(WexHandle *)h atIndex:(NSUInteger)i { [self put:h ? functionId(h.name) : 0 at:i]; }
+- (void)setFunctions:(const __unsafe_unretained id[])h withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFunction:h[i] atIndex:r.location + i]; }
+- (void)setOpaqueTriangleIntersectionFunctionWithSignature:(NSUInteger)s atIndex:(NSUInteger)i { [self put:1 at:i]; }
+- (void)setOpaqueTriangleIntersectionFunctionWithSignature:(NSUInteger)s withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self put:1 at:r.location + i]; }
+- (void)setBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {
+    NSAssert(i < 31, @"buffer index out of range"); ((uint64_t *)self.buffer.contents)[1 + i] = b ? b.gpuAddress + o : 0; self.bound[@(i)] = b;
+}
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained[])b offsets:(const NSUInteger[])o withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setBuffer:b[i] offset:o[i] atIndex:r.location + i]; }
+@end
+static void bindTable(id<MTLComputeCommandEncoder> e, id table, NSUInteger i) {
+    if (!table) { [e setBuffer:nil offset:0 atIndex:i]; return; }
+    if (![table isKindOfClass:WexTable.class]) { fprintf(stderr, "rtshim: a function table this shim did not create\n"); abort(); }
+    WexTable *t = table; [e setBuffer:t.buffer offset:0 atIndex:i];
+    for (id<MTLBuffer> b in t.bound.allValues) [e useResource:b usage:MTLResourceUsageRead];
+}
+static MTLComputePipelineDescriptor *unlinked(MTLComputePipelineDescriptor *p) {
+    NSArray<id<MTLFunction>> *f = p.linkedFunctions.functions;
+    if (!f.count) return p;
+    for (id<MTLFunction> x in f) if (x.functionType != MTLFunctionTypeIntersection) return p;   // visible functions: leave it to fail
+    MTLComputePipelineDescriptor *q = [p copy]; q.linkedFunctions = [MTLLinkedFunctions new]; return q;
+}
+static void functionTables(id<MTLDevice> d) {
+    NSError *err = nil;
+    id<MTLLibrary> l = [d newLibraryWithSource:@"kernel void wexrt_probe() {}" options:nil error:&err];
+    id<MTLComputePipelineState> any = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"wexrt_probe"] error:&err];
+    Class pc = object_getClass(any); SEL hs = @selector(functionHandleWithFunction:), ts = @selector(newIntersectionFunctionTableWithDescriptor:);
+    IMP oh = method_getImplementation(class_getInstanceMethod(pc, hs));
+    class_replaceMethod(pc, hs, imp_implementationWithBlock(^id(id self, id<MTLFunction> f) {
+        if (f.functionType != MTLFunctionTypeIntersection) return ((id (*)(id, SEL, id))oh)(self, hs, f);
+        WexHandle *h = [WexHandle new]; h.name = f.name; h.functionType = f.functionType; h.device = f.device; return h;
+    }), "@@:@");
+    class_replaceMethod(pc, ts, imp_implementationWithBlock(^id __attribute__((ns_returns_retained))(id<MTLComputePipelineState> self, MTLIntersectionFunctionTableDescriptor *desc) {
+        WexTable *t = [WexTable new]; t.device = self.device; t.functionCount = desc.functionCount; t.bound = [NSMutableDictionary new];
+        t.buffer = [self.device newBufferWithLength:256 + 4 * MAX(desc.functionCount, 1) options:MTLResourceStorageModeShared];
+        memset(t.buffer.contents, 0, t.buffer.length); *(uint32_t *)t.buffer.contents = (uint32_t)desc.functionCount; return t;
+    }), "@@:@");
+    SEL withDesc = @selector(newComputePipelineStateWithDescriptor:options:reflection:error:);
+    __block IMP odesc = replace(object_getClass(d), withDesc, ^id(id self, MTLComputePipelineDescriptor *p, NSUInteger o, id *r, NSError **e) {
+        return ((id (*)(id, SEL, id, NSUInteger, id *, NSError **))odesc)(self, withDesc, unlinked(p), o, r, e);
+    });
+    SEL later = @selector(newComputePipelineStateWithDescriptor:options:completionHandler:);
+    __block IMP olater = replace(object_getClass(d), later, ^void(id self, MTLComputePipelineDescriptor *p, NSUInteger o, id h) {
+        ((void (*)(id, SEL, id, NSUInteger, id))olater)(self, later, unlinked(p), o, h);
+    });
+    // The Intel encoders have no (or non-working) function table setters; programs also bind empty visible tables.
     id<MTLCommandBuffer> c = [[d newCommandQueue] commandBuffer]; id<MTLComputeCommandEncoder> x = [c computeCommandEncoder];
-    for (NSString *name in @[@"setIntersectionFunctionTable:atBufferIndex:", @"setVisibleFunctionTable:atBufferIndex:"]) {
-        SEL s = NSSelectorFromString(name);
-        class_addMethod(object_getClass(x), s, imp_implementationWithBlock(^(id self, id table, NSUInteger i) {
-            if (table) { fprintf(stderr, "rtshim: function tables are not supported on this GPU\n"); abort(); }
-        }), "v@:@Q");
-    }
-    Class accel = NSClassFromString(@"MTLIGAccelComputeCommandEncoder");
-    if (accel) class_addMethod(accel, NSSelectorFromString(@"setVisibleFunctionTable:atBufferIndex:"), imp_implementationWithBlock(^(id self, id table, NSUInteger i) {
-        if (table) { fprintf(stderr, "rtshim: function tables are not supported on this GPU\n"); abort(); }
-    }), "v@:@Q");
+    NSMutableArray<Class> *encoders = [NSMutableArray arrayWithObject:object_getClass(x)];
+    if (NSClassFromString(@"MTLIGAccelComputeCommandEncoder")) [encoders addObject:NSClassFromString(@"MTLIGAccelComputeCommandEncoder")];
     [x endEncoding];
+    for (Class e in encoders) {
+        class_replaceMethod(e, @selector(setIntersectionFunctionTable:atBufferIndex:), imp_implementationWithBlock(^(id self, id t, NSUInteger i) { bindTable(self, t, i); }), "v@:@Q");
+        class_replaceMethod(e, @selector(setIntersectionFunctionTables:withBufferRange:), imp_implementationWithBlock(^(id self, const __unsafe_unretained id *t, NSRange r) { for (NSUInteger i = 0; i < r.length; i++) bindTable(self, t[i], r.location + i); }), "v@:^@{_NSRange=QQ}");
+        class_addMethod(e, @selector(setVisibleFunctionTable:atBufferIndex:), imp_implementationWithBlock(^(id self, id t, NSUInteger i) {
+            if (t) { fprintf(stderr, "rtshim: visible function tables are not supported on this GPU\n"); abort(); }
+        }), "v@:@Q");
+        SEL use = @selector(useResource:usage:); Method m = class_getInstanceMethod(e, use);
+        if (m) { IMP ou = method_getImplementation(m); class_replaceMethod(e, use, imp_implementationWithBlock(^(id self, id r, NSUInteger u) {
+            ((void (*)(id, SEL, id, NSUInteger))ou)(self, use, [r isKindOfClass:WexTable.class] ? ((WexTable *)r).buffer : r, u); }), method_getTypeEncoding(m)); }
+    }
 }
 static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib) {
     SEL s = NSSelectorFromString(@"libraryDataContents");
@@ -38,7 +97,7 @@ __attribute__((constructor)) static void install(void) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return;
     Class c = object_getClass(d);
     allowBuilderPipelines(d);
-    acceptEmptyTables(d);
+    functionTables(d);
     replace(c, @selector(supportsRaytracing), ^BOOL(id self) { return YES; });
     replace(c, @selector(supportsRaytracingFromRender), ^BOOL(id self) { return YES; });
     SEL data = @selector(newLibraryWithData:error:);

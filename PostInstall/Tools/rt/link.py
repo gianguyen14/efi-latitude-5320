@@ -1,7 +1,8 @@
 import sys,struct,hashlib,re; sys.path.insert(0, sys.argv[1]); from llvm import *
+import tables
 # argv: <this directory> <path without .metallib>. Links every function of the library that uses ray tracing
 # or one of the builtins in builtins.ll, and works around one miscompiled store (fix_table_store).
-mem=dict(members(RTLIB)); ctx=user=None; listing=[]
+mem=dict(members(RTLIB)); ctx=user=None; listing=[]; ISECT=[]
 BUILTINS=open(sys.argv[1]+'/builtins.ll').read(); MISSING=set(re.findall(r'^define [^@\n]*@(air\.[\w.]+)\(', BUILTINS, re.M))
 SetLinkage=fn('LLVMSetLinkage',None,V,C.c_int)
 Verify=fn('LLVMVerifyModule',C.c_int,V,C.c_int,C.POINTER(C.c_char_p))
@@ -119,6 +120,13 @@ def lower(old, name):
         for n in need: done.add(n); link(user, parse(ctx,bitcode(mem[n])), n); pass
     if any(dc and n in MISSING for f,n,dc in funcs(user)):
         link(user, parse_ir(ctx,'\n'.join(re.findall(r'^target .*$', ir(user), re.M))+'\n'+BUILTINS,'builtins'), 'builtins')
+    takes_table='!"air.intersection_function_table"' in ir(user)
+    if takes_table:
+        for text,_ in ISECT:
+            link(user, parse_ir(ctx,text,'intersection function'), 'intersection function')
+        text=tables.emulate(ir(user), [f for _,f in ISECT], name)
+        ctx=ContextCreate(); user=parse_ir(ctx,text,'function table')
+        print(name,'function table over',[f['name'] for _,f in ISECT])
     if any(n=='air.get_null_intersection_function_table' for f,n,dc in funcs(user)):
         t='%struct._intersection_function_table_t'
         stub=(f'{chr(10).join(re.findall(r"^target .*$", ir(user), re.M))}\n{t} = type opaque\ndefine {t} addrspace(1)* @air.get_null_intersection_function_table() {{\n ret {t} addrspace(1)* null\n}}\n')
@@ -160,6 +168,11 @@ for _ in range(struct.unpack_from('<I',b,flo)[0]):
         length=struct.unpack_from('<H',b,q+4)[0]; at[b[q:q+4]]=(q+6,length); q+=6+length
     p+=struct.unpack_from('<I',b,p)[0]; entries.append(at)
 out=bytearray(b[:bco]); blob=bytearray(); changed=0
+def body_of(at):
+    off=struct.unpack_from('<Q',b,at[b'OFFT'][0]+16)[0]; return b[bco+off:bco+off+struct.unpack_from('<Q',b,at[b'MDSZ'][0])[0]]
+for at in entries:                       # intersection functions, for kernels that call them through a table
+    if b[at[b'TYPE'][0]]==6:
+        ISECT.append(tables.prepare(ir(parse(ContextCreate(),bitcode(body_of(at)))), b[at[b'NAME'][0]:sum(at[b'NAME'])-1].decode()))
 for at in entries:
     name=b[at[b'NAME'][0]:sum(at[b'NAME'])-1].decode()
     off=struct.unpack_from('<Q',b,at[b'OFFT'][0]+16)[0]; length=struct.unpack_from('<Q',b,at[b'MDSZ'][0])[0]

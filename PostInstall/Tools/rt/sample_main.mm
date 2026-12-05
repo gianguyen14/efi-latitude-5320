@@ -1,5 +1,5 @@
 // Runs the renderer of Apple's "Accelerating ray tracing using Metal" sample (not part of this repository) in a
-// window, with the sample's own useIntersectionFunctions:NO setting. See sample.sh.
+// window. SPHERES=0 turns the sample's custom intersection functions off (useIntersectionFunctions:NO). See sample.sh.
 //   sample check            create the ray tracing pipeline only, nothing is sent to the GPU
 //   sample <out.png>        render 120 frames on the GPU and save the accumulated image
 #import <Cocoa/Cocoa.h>
@@ -32,25 +32,33 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc < 2) return 2;
     id<MTLDevice> d = MTLCreateSystemDefaultDevice();
     if (!d.supportsRaytracing) { printf("supportsRaytracing is NO (shim missing)\n"); return 3; }
+    const bool custom = !getenv("SPHERES") || strcmp(getenv("SPHERES"), "0");
     if (!strcmp(argv[1], "check")) {
         NSError *e = nil; id<MTLLibrary> l = [d newDefaultLibrary];
-        uint32_t stride = 32; bool no = false;
+        uint32_t stride = 32; bool use = custom;
 #ifdef SUPPORTS_METAL_3
         bool perPrimitive = true;
 #else
         bool perPrimitive = false;
 #endif
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
-        [v setConstantValue:&stride type:MTLDataTypeUInt atIndex:0]; [v setConstantValue:&no type:MTLDataTypeBool atIndex:1]; [v setConstantValue:&perPrimitive type:MTLDataTypeBool atIndex:2];
+        [v setConstantValue:&stride type:MTLDataTypeUInt atIndex:0]; [v setConstantValue:&use type:MTLDataTypeBool atIndex:1]; [v setConstantValue:&perPrimitive type:MTLDataTypeBool atIndex:2];
         id<MTLFunction> f = [l newFunctionWithName:@"raytracingKernel" constantValues:v error:&e];
-        id<MTLComputePipelineState> p = f ? [d newComputePipelineStateWithFunction:f error:&e] : nil;
+        MTLComputePipelineDescriptor *pd = [MTLComputePipelineDescriptor new]; pd.computeFunction = f;
+        id<MTLFunction> sphere = custom ? [l newFunctionWithName:@"sphereIntersectionFunction" constantValues:v error:&e] : nil;
+        if (custom) { if (!sphere) { printf("intersection function FAILED %s\n", e.localizedDescription.UTF8String ?: ""); _exit(1); }
+            pd.linkedFunctions = [MTLLinkedFunctions new]; pd.linkedFunctions.functions = @[sphere]; }
+        id<MTLComputePipelineState> p = f ? [d newComputePipelineStateWithDescriptor:pd options:0 reflection:nil error:&e] : nil;
         if (!p) { printf("pipeline FAILED %s\n", e.localizedDescription.UTF8String ?: ""); _exit(1); }
         // encode the dispatch the way the renderer binds it, including the empty function table; never committed
         id<MTLCommandBuffer> c = [[d newCommandQueue] commandBuffer]; id<MTLComputeCommandEncoder> x = [c computeCommandEncoder];
         id<MTLBuffer> b = [d newBufferWithLength:65536 options:0];
         for (int i = 0; i < 4; i++) [x setBuffer:b offset:0 atIndex:i];
         [x setAccelerationStructure:[d newAccelerationStructureWithSize:4096] atBufferIndex:4];
-        [x setIntersectionFunctionTable:nil atBufferIndex:5];
+        id<MTLIntersectionFunctionTable> table = nil;
+        if (custom) { MTLIntersectionFunctionTableDescriptor *td0 = [MTLIntersectionFunctionTableDescriptor new]; td0.functionCount = 2;
+            table = [p newIntersectionFunctionTableWithDescriptor:td0]; [table setBuffer:b offset:0 atIndex:0]; [table setFunction:[p functionHandleWithFunction:sphere] atIndex:1]; }
+        [x setIntersectionFunctionTable:table atBufferIndex:5];
         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:8 height:8 mipmapped:NO]; td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         for (int i = 1; i < 3; i++) [x setTexture:[d newTextureWithDescriptor:td] atIndex:i];
         td.pixelFormat = MTLPixelFormatR32Uint; [x setTexture:[d newTextureWithDescriptor:td] atIndex:0];
@@ -63,7 +71,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     MTKView *view = [[MTKView alloc] initWithFrame:NSMakeRect(0, 0, W, H) device:d];
     view.colorPixelFormat = MTLPixelFormatRGBA16Float; view.paused = YES; view.enableSetNeedsDisplay = NO; view.autoResizeDrawable = NO; view.drawableSize = CGSizeMake(W, H);
     win.contentView = view; win.title = @"Apple ray tracing sample (software)"; [win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
-    Scene *scene = [Scene newInstancedCornellBoxSceneWithDevice:d useIntersectionFunctions:NO];
+    Scene *scene = [Scene newInstancedCornellBoxSceneWithDevice:d useIntersectionFunctions:custom];
     Renderer *r = [[Renderer alloc] initWithDevice:d scene:scene];
     printf("scene and acceleration structures built\n");
     [r mtkView:view drawableSizeWillChange:CGSizeMake(W, H)]; view.delegate = r;

@@ -1,5 +1,6 @@
 // Software ray tracing against a CPU reference: random triangle scenes, every ray checked.
-//   rt_cases <linked.metallib> <many|query|inst|refit|compact|box|render|primdata|primgeo|primrefit|motion|curve> [run]
+//   rt_cases <linked.metallib> <many|query|inst|refit|compact|box|render|primdata|primgeo|primrefit|motion|curve|ift|alpha>
+// ift and alpha use intersection function tables and need -DPLAIN with the shim (see app.sh). [run]
 // Built with -DPLAIN it is an ordinary program: it checks supportsRaytracing and compiles the .metal source itself,
 // with no knowledge of the linking. That only works with rtshim.dylib inserted.
 // Without "run" everything is only encoded. "run" executes unverified GPU code and can hang the GPU.
@@ -29,10 +30,14 @@ static BOOL cross_tri(const Ray *r, const simd_float3 *v, double *t, double *mar
     *margin = fmin(fmin(u, w), 1 - u - w);
     return *t > 0 && *t < 100;
 }
+static double barycentricU(const Ray *r, const simd_float3 *v) {   // weight of the second vertex
+    simd_double3 o = simd_double(r->o.xyz), d = simd_double(r->d.xyz), a = simd_double(v[0]), e1 = simd_double(v[1]) - a, e2 = simd_double(v[2]) - a;
+    simd_double3 p = simd_cross(d, e2); return simd_dot(o - a, p) / simd_dot(e1, p);
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout, NULL);
     if (argc < 3) return 2;
-    NSString *kind = @(argv[2]); BOOL go = argc > 3 && !strcmp(argv[3], "run"), inst = [kind isEqual:@"inst"]; BOOL refit = [kind isEqual:@"refit"], compact = [kind isEqual:@"compact"], box = [kind isEqual:@"box"], render = [kind isEqual:@"render"], motion = [kind isEqual:@"motion"], curve = [kind isEqual:@"curve"], primdata = [kind hasPrefix:@"prim"], primgeo = [kind isEqual:@"primgeo"] || [kind isEqual:@"primrefit"];
+    NSString *kind = @(argv[2]); BOOL go = argc > 3 && !strcmp(argv[3], "run"), inst = [kind isEqual:@"inst"]; BOOL refit = [kind isEqual:@"refit"], compact = [kind isEqual:@"compact"], box = [kind isEqual:@"box"], render = [kind isEqual:@"render"], motion = [kind isEqual:@"motion"], curve = [kind isEqual:@"curve"], ift = [kind isEqual:@"ift"], alpha = [kind isEqual:@"alpha"], primdata = [kind hasPrefix:@"prim"], primgeo = [kind isEqual:@"primgeo"] || [kind isEqual:@"primrefit"];
     if ([kind isEqual:@"primrefit"]) refit = YES;
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue];
 #ifdef PLAIN
@@ -85,6 +90,19 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLAccelerationStructureBoundingBoxGeometryDescriptor *bg = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
         bg.boundingBoxBuffer = bb; bg.boundingBoxStride = sizeof *b; bg.boundingBoxCount = SPHERES;
         p.geometryDescriptors = @[bg];
+    }
+    if (ift) {   // the same kind of spheres in two geometries, each with its own table entry
+        NSMutableArray *two = [NSMutableArray new]; id<MTLBuffer> bb = [d newBufferWithLength:SPHERES * sizeof(MTLAxisAlignedBoundingBox) options:MTLResourceStorageModeShared];
+        MTLAxisAlignedBoundingBox *b = bb.contents;
+        for (int i = 0; i < SPHERES; i++) {
+            float x = rnd(-1, 1), y = rnd(-1, 1), z = rnd(1, 3), r = rnd(.03f, .12f);
+            sph[i] = simd_make_float4(x, y, z, r);
+            b[i].min = (MTLPackedFloat3){{{x - r, y - r, z - r}}}; b[i].max = (MTLPackedFloat3){{{x + r, y + r, z + r}}};
+        }
+        for (int j = 0; j < 2; j++) { MTLAccelerationStructureBoundingBoxGeometryDescriptor *bg = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
+            bg.boundingBoxBuffer = bb; bg.boundingBoxBufferOffset = j * SPHERES / 2 * sizeof *b; bg.boundingBoxStride = sizeof *b; bg.boundingBoxCount = SPHERES / 2;
+            bg.intersectionFunctionTableOffset = j; [two addObject:bg]; }
+        p.geometryDescriptors = two;
     }
     simd_float3 *v1 = calloc(n * 3, sizeof *v1);   // second keyframe
     if (motion) {
@@ -167,6 +185,12 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
         rd.vertexFunction = [lib newFunctionWithName:@"vs"]; rd.fragmentFunction = [lib newFunctionWithName:fname]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
         rp = [d newRenderPipelineStateWithDescriptor:rd error:&err];
+    } else if (ift || alpha) {
+        NSArray<NSString *> *names = ift ? @[@"sphereAll", @"sphereEven"] : @[@"cutout"];
+        NSMutableArray<id<MTLFunction>> *fs = [NSMutableArray new]; for (NSString *x in names) [fs addObject:[lib newFunctionWithName:x]];
+        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = [lib newFunctionWithName:fname];
+        cd.linkedFunctions = [MTLLinkedFunctions new]; cd.linkedFunctions.functions = fs;
+        ps = [d newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&err];
     } else ps = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:fname] error:&err];
     if (!ps && !rp) { printf("%s: no trace pipeline: %s\n", argv[2], err.localizedDescription.UTF8String); _exit(1); }
     id<MTLBuffer> rb = [d newBufferWithLength:RAYS * sizeof(Ray) options:MTLResourceStorageModeShared];
@@ -211,6 +235,14 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (inst) [e useResource:mesh usage:MTLResourceUsageRead];
     [e setBuffer:rb offset:0 atIndex:1]; [e setBuffer:hb offset:0 atIndex:2];
     if (box) [e setBuffer:sb offset:0 atIndex:3];
+    if (ift || alpha) {
+        MTLIntersectionFunctionTableDescriptor *td = [MTLIntersectionFunctionTableDescriptor new]; td.functionCount = ift ? 2 : 1;
+        id<MTLIntersectionFunctionTable> table = [ps newIntersectionFunctionTableWithDescriptor:td];
+        NSArray<NSString *> *names = ift ? @[@"sphereAll", @"sphereEven"] : @[@"cutout"];
+        for (int j = 0; j < (int)names.count; j++) [table setFunction:[ps functionHandleWithFunction:[lib newFunctionWithName:names[j]]] atIndex:j];
+        if (ift) { [table setBuffer:sb offset:0 atIndex:0]; [table setBuffer:sb offset:SPHERES / 2 * sizeof(simd_float4) atIndex:1]; }
+        [e setIntersectionFunctionTable:table atBufferIndex:3];
+    }
     [e dispatchThreads:MTLSizeMake(RAYS, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
     [e endEncoding];
     }
@@ -247,9 +279,23 @@ int main(int argc, char **argv) { @autoreleasepool {
             if (fabs(m) < 1e-4) grazing = YES;
             if (m >= 0 && t < best) { best = t; bp = k; bi = 0; }
         }
-        if (!box && !curve && !motion) for (int j = 0; j < copies; j++) for (int k = 0; k < n; k++) {
+        if (ift) for (int k = 0; k < SPHERES; k++) {
+            int g2 = k >= SPHERES / 2, local = k - g2 * SPHERES / 2; if (g2 && (local & 1)) continue;   // the second function rejects odd spheres
+            simd_double3 oc = simd_double(rays[i].o.xyz) - simd_double(sph[k].xyz), dir = simd_double(rays[i].d.xyz);
+            double A = simd_dot(dir, dir), B = simd_dot(oc, dir), C = simd_dot(oc, oc) - (double)sph[k].w * sph[k].w, D = B * B - A * C;
+            if (fabs(D) < 1e-6) grazing = YES;
+            if (D < 0) continue;
+            double t = (-B - sqrt(D)) / A;
+            if (t > 0 && t < best) { best = t; bp = local; bi = g2; }
+        }
+        if (!box && !curve && !motion && !ift) for (int j = 0; j < copies; j++) for (int k = 0; k < n; k++) {
             double t, m; if (!cross_tri(&rays[i], &world[(j * n + k) * 3], &t, &m)) continue;
             if (fabs(m) < 1e-4) grazing = YES;
+            if (alpha && m >= 0) {   // the cutout function: every third triangle, half of each triangle and far hits are holes
+                double u = barycentricU(&rays[i], &world[(j * n + k) * 3]);
+                if (fabs(u - .4) < 1e-4 || fabs(t - 2.5) < 1e-3) grazing = YES;
+                if (k % 3 == 0 || u > .4 || t > 2.5) continue;
+            }
             if (m >= 0 && t < best) { best = t; bp = k; bi = j; }
         }
         cpuHits += bp >= 0; gpuHits += h[i].t >= 0;

@@ -86,3 +86,32 @@ kernel void primgeo(primitive_acceleration_structure a [[buffer(0)]], const devi
     bool none = h.type == intersection_type::none;
     out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.geometry_id), none ? 0 : *(const device int *)h.primitive_data};
 }
+// custom intersection functions through a function table
+struct BoxAnswer { bool accept [[accept_intersection]]; float distance [[distance]]; };
+static BoxAnswer sphere(float4 s, float3 o, float3 d, float tmin, float tmax) {
+    float3 oc = o - s.xyz; float A = dot(d, d), B = dot(oc, d), C = dot(oc, oc) - s.w * s.w, D = B * B - A * C;
+    if (D < 0) return {false, 0};
+    float t = (-B - sqrt(D)) / A;
+    return {t > tmin && t < tmax, t};
+}
+[[intersection(bounding_box)]] BoxAnswer sphereAll(float3 o [[origin]], float3 d [[direction]], float tmin [[min_distance]], float tmax [[max_distance]],
+        uint prim [[primitive_id]], const device float4 *spheres [[buffer(0)]]) { return sphere(spheres[prim], o, d, tmin, tmax); }
+[[intersection(bounding_box)]] BoxAnswer sphereEven(float3 o [[origin]], float3 d [[direction]], float tmin [[min_distance]], float tmax [[max_distance]],
+        uint prim [[primitive_id]], const device float4 *spheres [[buffer(1)]]) { if (prim & 1) return {false, 0}; return sphere(spheres[prim], o, d, tmin, tmax); }
+kernel void ift(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], intersection_function_table<> table [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<> x;
+    auto h = x.intersect(r, a, table);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.geometry_id), 0};
+}
+[[intersection(triangle, triangle_data)]] bool cutout(uint prim [[primitive_id]], float2 bary [[barycentric_coord]], float t [[distance]]) {
+    return prim % 3 != 0 && bary.x <= 0.4 && t <= 2.5;
+}
+kernel void alpha(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], intersection_function_table<triangle_data> table [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data> x;
+    auto h = x.intersect(r, a, table);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : 0, 0};
+}

@@ -1,18 +1,18 @@
 # Graph Report - efi-latitude-5320  (2026-12-05)
 
 ## Corpus Check
-- 163 files · ~89,731 words
+- 163 files · ~91,442 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 177 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
 - WARNING: 177 of 343 files seen (52%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 938 nodes · 1309 edges · 108 communities (42 shown, 66 thin omitted)
+- 939 nodes · 1309 edges · 114 communities (48 shown, 66 thin omitted)
 - Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 59 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `d5f281d2`
+- Built from commit: `c44bc581`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -21,7 +21,7 @@
 - WhateverXe GPU and Boot-args
 - wexlink.mm
 - query.metal
-- vtransfer_check.swift
+- vtencode_check.swift
 - CPU Power Limit (PL1/ECDPTF)
 - install_wa3.sh
 - Recommended BIOS settings
@@ -102,6 +102,7 @@
 - Sleep deadlock on Tiger Lake
 - btpin.c
 - cpuclock.c
+- Metal
 - bundle.sh
 - redirect.sh
 - adapter.sh
@@ -112,9 +113,15 @@
 - airplayfix.sh
 - mesh/run.sh
 - Picture
+- vtransfer_check.swift
 - dylib.sh script
 - driver.sh
+- vtencode_verify.swift
 - flags.sh
+- CoreVideo
+- smcsensors.c
+- run
+- PostInstall/Tools
 
 ## God Nodes (most connected - your core abstractions)
 1. `WexMeshEncoder` - 32 edges
@@ -151,15 +158,15 @@
 - **GPU reset storm fix set** — handoff_context_wexnoposh, handoff_context_wexleakfix, handoff_context_wexteardownfix, handoff_context_wexnoccs [EXTRACTED 0.85]
 - **XMM 7360 modem probe/decode tools** — postinstall_tools_xmm_xmm_decode, postinstall_tools_xmm_xmm_psi, postinstall_tools_xmm_xmm_regs, postinstall_tools_xmm_xmm_reset [EXTRACTED 0.85]
 
-## Communities (108 total, 66 thin omitted)
+## Communities (114 total, 66 thin omitted)
 
 ### Community 0 - "subprocess"
 Cohesion: 0.05
 Nodes (39): freezewatch.sh, S0ixStandby PMC page, S0ixStandby kext, OpenCore config.plist, sleep_power_test.py, WEXXmmProbe property, WEXXmmPsi property, xmm_regs.py (+31 more)
 
 ### Community 1 - "WhateverXe GPU and Boot-args"
-Cohesion: 0.07
-Nodes (32): amfi_get_out_of_my_way=0x1, AppleIntelTGLCompat, Boot-args table, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, amfi_get_out_of_my_way=0x1 (+24 more)
+Cohesion: 0.11
+Nodes (18): AppleIntelTGLCompat, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, App Store GPU hang (VTDecoder fixed batch 0x402db000), EFI repository (efi-latitude-5320), Bounded engine reset (-wexnoreset toggles) (+10 more)
 
 ### Community 2 - "wexlink.mm"
 Cohesion: 0.06
@@ -169,9 +176,9 @@ Nodes (12): NSObject, -initWithLibrarybinaryDatadeviceerror, WexHandle, WexTable
 Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
-### Community 4 - "vtransfer_check.swift"
-Cohesion: 0.06
-Nodes (24): CoreGraphics, CoreMedia, CoreVideo, WEXRaplProbe property, WhateverXe kext, AppleIntelTGLGraphicsVADriver crash with 420v scaling, -wexgvanoassert, PostInstall/Tools (+16 more)
+### Community 4 - "vtencode_check.swift"
+Cohesion: 0.17
+Nodes (5): CoreMedia, -wexnohwdecode, check(), check(), VideoToolbox
 
 ### Community 5 - "CPU Power Limit (PL1/ECDPTF)"
 Cohesion: 0.08
@@ -182,19 +189,19 @@ Cohesion: 0.18
 Nodes (11): BIOS defaults restore procedure, Fastboot = Thorough, SATA/NVMe Operation = AHCI/NVMe, Secure Boot Disabled, VT-d Enabled, SK hynix BC711 NVMe, PC711Probe.kext, macOS Tahoe 26.7.1 (+3 more)
 
 ### Community 8 - "hang_kill.swift"
-Cohesion: 0.05
-Nodes (23): AppKit, AVFoundation, Foundation, Metal, timed(), pct(), run(), decodeOnce() (+15 more)
+Cohesion: 0.08
+Nodes (19): AppKit, AVFoundation, decodeOnce(), log(), reportNames(), spawn(), stop(), temperature() (+11 more)
 
 ### Community 9 - "mtlleak_check.swift"
-Cohesion: 0.10
-Nodes (20): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), AppleSMC, alert(), append(), sample() (+12 more)
+Cohesion: 0.07
+Nodes (30): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), amfi_get_out_of_my_way=0x1, Boot-args table, amfi_get_out_of_my_way=0x1, Camera / video call GPU reset storm (+22 more)
 
 ### Community 10 - "vtbgra.c"
 Cohesion: 0.21
 Nodes (3): my_create(), my_cwo(), patched()
 
 ### Community 12 - "searched"
-Cohesion: 0.46
+Cohesion: 0.40
 Nodes (3): answer(), property(), searched()
 
 ### Community 13 - "Audio (AppleALC)"
@@ -290,12 +297,16 @@ Cohesion: 0.25
 Nodes (9): USB port map, Display Sleep workaround (pmset), AppleIntelFramebuffer slow ack, pmset parameters, Sleep deadlock on Tiger Lake, USB wake assertions (2.4G receiver, 58200), Deep Idle sleep (S0ixStandby), pmset display-sleep workaround (+1 more)
 
 ### Community 86 - "btpin.c"
-Cohesion: 0.18
+Cohesion: 0.14
 Nodes (8): BlueToolFixup/BTLEAdvFixup, bluetoothd, addChunk(), main(), matches(), parsePatterns(), scan(), x86Slice()
 
 ### Community 87 - "cpuclock.c"
-Cohesion: 0.17
+Cohesion: 0.15
 Nodes (6): powermetrics, now(), run(), cpulimit_probe.sh script, main(), now()
+
+### Community 89 - "Metal"
+Cohesion: 0.19
+Nodes (4): Foundation, Metal, timed(), pct()
 
 ### Community 91 - "redirect.sh"
 Cohesion: 0.67
@@ -320,6 +331,26 @@ Nodes (4): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, un
 ### Community 100 - "Picture"
 Cohesion: 0.12
 Nodes (16): How, ARRAYS, GROUPS, INDIRECT, MIXED, THREADS, Picture, CELLS (+8 more)
+
+### Community 101 - "vtransfer_check.swift"
+Cohesion: 0.22
+Nodes (5): AppleIntelTGLGraphicsVADriver crash with 420v scaling, MachO, buffer(), fill(), mean()
+
+### Community 104 - "vtencode_verify.swift"
+Cohesion: 0.57
+Nodes (4): expectedLuma(), fill(), gradient(), measure()
+
+### Community 110 - "CoreVideo"
+Cohesion: 0.33
+Nodes (4): CoreGraphics, CoreVideo, ms(), pct()
+
+### Community 111 - "smcsensors.c"
+Cohesion: 0.43
+Nodes (5): AppleSMC, call(), k4(), main(), rd()
+
+### Community 113 - "PostInstall/Tools"
+Cohesion: 0.40
+Nodes (4): WEXRaplProbe property, WhateverXe kext, PostInstall/Tools, wexcapture.sh script
 
 ## Ambiguous Edges - Review These
 - `psi_extract.py` → `xmm_psi.py`  [AMBIGUOUS]
@@ -346,7 +377,7 @@ _Questions this graph is uniquely positioned to answer:_
 - **Should `subprocess` be split into smaller, more focused modules?**
   _Cohesion score 0.05432098765432099 - nodes in this community are weakly interconnected._
 - **Should `WhateverXe GPU and Boot-args` be split into smaller, more focused modules?**
-  _Cohesion score 0.07056451612903226 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.1111111111111111 - nodes in this community are weakly interconnected._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

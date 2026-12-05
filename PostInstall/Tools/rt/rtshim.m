@@ -267,6 +267,9 @@ static void install(Class c) {
 #endif
     replace(c, @selector(supportsRaytracing), ^BOOL(id self) { return YES; });
     replace(c, @selector(supportsRaytracingFromRender), ^BOOL(id self) { return YES; });
+    // reported as missing by the Tiger Lake driver, but both compile and compute correctly (metal3/flags.sh)
+    for (NSString *name in @[@"supportsInt64", @"supportsPullModelInterpolation"])
+        replace(c, NSSelectorFromString(name), ^BOOL(id self) { return YES; });
     SEL data = @selector(newLibraryWithData:error:);
     origData = method_getImplementation(class_getInstanceMethod(c, data));
     replace(c, data, ^id(id self, dispatch_data_t in, NSError **e) {

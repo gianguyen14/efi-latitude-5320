@@ -15,7 +15,7 @@ static NSString *const SOURCE = @
 "    o[10] = as_type<uint>(float(a)); o[11] = long(float(a >> 2));\n"
 "}\n"
 "struct O { float4 p [[position]]; float2 at; };\n"
-"vertex O big(uint i [[vertex_id]]) { O o; float2 p = float2(i == 1 ? 3 : -1, i == 2 ? 3 : -1); o.p = float4(p, 0, 1); o.at = float2(p.x + 1, 1 - p.y) * 8; return o; }\n"
+"vertex O big(uint i [[vertex_id]], constant float *w [[buffer(0)]]) { O o; float2 p = float2(i == 1 ? 3 : -1, i == 2 ? 3 : -1); o.p = float4(p * w[i], 0, w[i]); o.at = float2(p.x + 1, 1 - p.y) * 8; return o; }\n"
 "struct I { float4 p [[position]]; interpolant<float2, interpolation::perspective> at; };\n"
 "struct C { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
 "fragment C pull(I in [[stage_in]], constant float2 &offset [[buffer(0)]], constant uint &sample [[buffer(1)]]) {\n"
@@ -56,6 +56,7 @@ int main(int argc, char **argv) {
         if (!l) { printf("library: %s\n", e.localizedDescription.UTF8String); return 1; }
         id<MTLCommandQueue> q = [d newCommandQueue];
         int bad = 0;
+        printf("reported: int64 %d, pull-model interpolation %d\n", [[(id)d valueForKey:@"supportsInt64"] boolValue], d.supportsPullModelInterpolation);
 
         id<MTLComputePipelineState> wide = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"wide"] error:&e];
         if (!wide) { printf("int64  pipeline: %s\n", e.localizedDescription.UTF8String); return 1; }
@@ -96,7 +97,8 @@ int main(int argc, char **argv) {
         if (!r) { printf("pull   pipeline: %s\n", e.localizedDescription.UTF8String); return 1; }
         MTLSamplePosition at[4]; [d getDefaultSamplePositions:at count:4];
         const float offsets[4][2] = {{0.25, 0.75}, {0, 0}, {0.9375, 0.5}, {0.5, 0.0625}};
-        for (int n = 0; n < 4; n++) @autoreleasepool {
+        for (int n = 0; n < 8; n++) @autoreleasepool {                  // second round with different w per vertex
+            const float flat[3] = {1, 1, 1}, deep[3] = {1, 2, 4}, *w = n < 4 ? flat : deep;
             MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
             id<MTLBuffer> back[2];
             id<MTLTexture> resolved[2];
@@ -108,10 +110,10 @@ int main(int argc, char **argv) {
                 pass.colorAttachments[t].loadAction = MTLLoadActionClear; pass.colorAttachments[t].storeAction = MTLStoreActionMultisampleResolve;
                 back[t] = [d newBufferWithLength:SIDE * SIDE * 8 options:0];
             }
-            uint32_t sample = n;
+            uint32_t sample = n % 4;
             c = [q commandBuffer];
             id<MTLRenderCommandEncoder> enc = [c renderCommandEncoderWithDescriptor:pass];
-            [enc setRenderPipelineState:r]; [enc setFragmentBytes:offsets[n] length:8 atIndex:0]; [enc setFragmentBytes:&sample length:4 atIndex:1];
+            [enc setRenderPipelineState:r]; [enc setVertexBytes:w length:12 atIndex:0]; [enc setFragmentBytes:offsets[n % 4] length:8 atIndex:0]; [enc setFragmentBytes:&sample length:4 atIndex:1];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
             id<MTLBlitCommandEncoder> b = [c blitCommandEncoder];
             for (int t = 0; t < 2; t++) [b copyFromTexture:resolved[t] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(SIDE, SIDE, 1) toBuffer:back[t] destinationOffset:0 destinationBytesPerRow:SIDE * 8 destinationBytesPerImage:SIDE * SIDE * 8];
@@ -119,12 +121,15 @@ int main(int argc, char **argv) {
             if (!finish(c, run, "pull")) break;
             const char *names[4] = {"at_offset", "at_center", "at_sample", "at_centroid"};
             for (int m = 0; m < 4; m++) {
-                int wrong = 0; float ox = m == 0 ? offsets[n][0] : m == 2 ? at[n].x : 0.5f, oy = m == 0 ? offsets[n][1] : m == 2 ? at[n].y : 0.5f;
+                int wrong = 0; float ox = m == 0 ? offsets[n % 4][0] : m == 2 ? at[n % 4].x : 0.5f, oy = m == 0 ? offsets[n % 4][1] : m == 2 ? at[n % 4].y : 0.5f;
                 for (int y = 0; y < SIDE; y++) for (int x = 0; x < SIDE; x++) {
                     const __fp16 *got = (const __fp16 *)back[m / 2].contents + (y * SIDE + x) * 4 + (m % 2) * 2;
-                    if (fabsf(got[0] - (x + ox)) > 0.02f || fabsf(got[1] - (y + oy)) > 0.02f) if (!wrong++) printf("pull   %s first wrong at %d,%d: %.4f %.4f, wanted %.4f %.4f\n", names[m], x, y, (float)got[0], (float)got[1], x + ox, y + oy);
+                    // perspective-correct value at that point of the screen, from the barycentrics of the covering triangle
+                    float l1 = (x + ox) / 8 / 4, l2 = (2 - (y + oy) / 8) / 4, q0 = (1 - l1 - l2) / w[0], q1 = l1 / w[1], q2 = l2 / w[2], sum = q0 + q1 + q2;
+                    float wantX = (q1 * 32) / sum, wantY = (q0 * 16 + q1 * 16 + q2 * -16) / sum;
+                    if (fabsf(got[0] - wantX) > 0.03f || fabsf(got[1] - wantY) > 0.03f) if (!wrong++) printf("pull   %s first wrong at %d,%d: %.4f %.4f, wanted %.4f %.4f\n", names[m], x, y, (float)got[0], (float)got[1], wantX, wantY);
                 }
-                printf("pull   %-11s (offset %.4f %.4f): pixels %d, wrong %d\n", names[m], ox, oy, SIDE * SIDE, wrong); bad += wrong != 0;
+                printf("pull   %-11s %s (offset %.4f %.4f): pixels %d, wrong %d\n", names[m], n < 4 ? "flat" : "deep", ox, oy, SIDE * SIDE, wrong); bad += wrong != 0;
             }
         }
         return bad != 0;

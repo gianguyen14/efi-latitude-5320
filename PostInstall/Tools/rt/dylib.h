@@ -50,7 +50,8 @@ static id<MTLLibrary> checked(id<MTLLibrary> lib, NSError **error) {
 static id<MTLLibrary> withDylibs(id device, id<MTLLibrary> lib, NSError **error) {
     NSData *in = contentsOf(lib);
     if (!in || lib.type == MTLLibraryTypeDynamic) return lib;
-    if (!memmem(in.bytes, in.length, "air.dyld_", 9) && !memmem(in.bytes, in.length, "air.global_binding", 18)) return checked(lib, error);
+    if (!memmem(in.bytes, in.length, "air.dyld_", 9) && !memmem(in.bytes, in.length, "air.global_binding", 18) &&
+        (getenv("WEXRT_ALLOW_ADDRESS_TABLES") || !wexAddressTable(in))) return lib;
     NSMutableString *log = [NSMutableString new]; NSUInteger changed = 0;
     NSData *out = wexStatic(in, ^NSData *(NSString *n) { return dylibNamed(n); }, log, &changed);
     id<MTLLibrary> made = out ? fromBytes(device, out, error) : nil;

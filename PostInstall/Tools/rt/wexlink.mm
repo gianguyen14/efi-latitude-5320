@@ -770,9 +770,17 @@ static NSString *asArguments(NSString *text, NSString *name) {
         NSArray *parts = splitArgs(body(text, node));
         require(parts.count == 3 && has(parts[0], @"air.global_binding"), [name stringByAppendingString:@": unreadable global binding"]);
         NSString *global = need(parts[1], @"@([\\w.$]+)$", 0, @"unreadable bound global")[1];
-        NSString *t = need(text, [NSString stringWithFormat:@"^@%@ = [^\\n]*?\\bconstant (.*\\*) undef(?:, align \\d+)?$", esc(global)], M, [@"unsupported bound global " stringByAppendingString:global])[1];
+        // a pointer is stored as it is; a texture or sampler as a structure of one pointer, loaded through its member
+        NSString *t = nil, *from = [@"@" stringByAppendingString:global];
+        NSArray *plain = search(text, [NSString stringWithFormat:@"^@%@ = [^\\n]*?\\bconstant (.*\\*) undef(?:, align \\d+)?$", esc(global)], M);
+        if (plain) t = plain[1];
+        else {
+            NSString *wrap = need(text, [NSString stringWithFormat:@"^@%@ = [^\\n]*?\\bconstant (%%\"[^\"]+\"|%%[\\w.$]+) undef(?:, align \\d+)?$", esc(global)], M, [@"unsupported bound global " stringByAppendingString:global])[1];
+            t = need(text, [NSString stringWithFormat:@"^%@ = type \\{ ([^,{}]*\\*) \\}$", esc(wrap)], M, [@"unsupported type of bound global " stringByAppendingString:global])[1];
+            from = [NSString stringWithFormat:@"getelementptr inbounds (%@, %@ addrspace(2)* @%@, i64 0, i32 0)", wrap, wrap, global];
+        }
         NSString *arg = [NSString stringWithFormat:@"%%wexg%lu", i];
-        NSString *load = [NSString stringWithFormat:@"^(\\s+)(%%[\\w.]+) = load %@, %@ addrspace\\(2\\)\\* @%@(?![\\w.$])[^\\n]*$", esc(t), esc(t), esc(global)];
+        NSString *load = [NSString stringWithFormat:@"^(\\s+)(%%[\\w.-]+) = load %@, %@ addrspace\\(2\\)\\* %@(?![\\w.$])[^\\n]*$", esc(t), esc(t), esc(from)];
         text = sub(text, load, M, ^NSString *(NSArray<NSString *> *g) { return [NSString stringWithFormat:@"%@%@ = bitcast %@ %@ to %@", g[1], g[2], t, arg, t]; });
         NSArray *left = search(text, [NSString stringWithFormat:@"^[ \\t][^\\n]*@%@(?![\\w.$])[^\\n]*", esc(global)], M);
         require(!left, [NSString stringWithFormat:@"%@: bound global %@ is used in a way that cannot become an argument: %@", name, global, trim(left[0])]);
@@ -812,12 +820,69 @@ static void inlineAll(V ctx, V module, NSString *name) {
         L.SetLinkage(f.f, 8);
     }
 }
+// ---- constant data holding addresses. Nothing writes those addresses (no relocation on this GPU): they read as zero.
+static bool holdsAddress(V c, int depth) {
+    if (L.IsAGlobalValue(c)) return true;
+    int n = depth < 16 ? L.GetNumOperands(c) : 0;
+    for (int i = 0; i < n; i++) if (holdsAddress(L.GetOperand(c, i), depth + 1)) return true;
+    return false;
+}
+static NSString *addressTable(V m) {
+    for (V g = L.GetFirstGlobal(m); g; g = L.GetNextGlobal(g)) {
+        size_t n = 0; const char *s = L.GetValueName2(g, &n);
+        if (!strncmp(s, "llvm.", 5) || !strncmp(s, "air.", 4) || L.IsDeclaration(g) || !L.GetFirstUse(g)) continue;
+        V init = L.GetInitializer(g);
+        if (init && holdsAddress(init, 0)) return [NSString stringWithUTF8String:s] ?: @"?";
+    }
+    return nil;
+}
+// A load from such a table with one index known only at run time becomes the loads of every element, each at a constant
+// place (which the optimizer turns into the address itself), and a choice among them. Anything else is left alone.
+static NSString *choose(NSString *text) {
+    if (findall(text, @"^define [^\n]*", M).count != 1) return text;
+    __block NSUInteger n = 0;
+    for (NSString *name in findall(text, @"^@[\\w.$]+(?= = [^\\n]*\\bconstant \\[\\d+ x )", M)) {
+        NSArray *g = need(text, [NSString stringWithFormat:@"^%@ = [^\\n]*?\\bconstant (\\[(\\d+) x [^\\n]*)$", esc(name)], M, @"unreadable table");
+        NSString *rest = g[1]; NSUInteger depth = 0, end = 0;
+        for (NSUInteger i = 0; i < rest.length && !end; i++) { unichar c = [rest characterAtIndex:i]; depth += c == '['; if (c == ']' && !--depth) end = i + 1; }
+        NSString *A = [rest substringToIndex:end]; NSInteger N = [g[2] integerValue];
+        if (N < 1 || N > 64) continue;
+        if (search(g[0], @"(?<!addrspace\\(\\d)\\)\\* @", 0)) continue;       // functions: a choice of them would be an indirect call
+        NSString *gep = [NSString stringWithFormat:@"^\\s+(%%[\\w.-]+) = getelementptr inbounds %@, %@ addrspace\\(2\\)\\* %@, i64 0, (i32|i64) (%%[\\w.-]+)((?:, i32 \\d+)*)(?:, ![^\\n]*)?$", esc(A), esc(A), esc(name)];
+        NSMutableDictionary *geps = [NSMutableDictionary new];
+        for (NSString *line in findall(text, [NSString stringWithFormat:@"(%@)", gep], M)) { NSArray *p = need(line, gep, M, @"unreadable table index"); geps[p[1]] = p; }
+        for (NSString *pointer in geps) {
+            NSArray *p = geps[pointer];
+            NSString *load = [NSString stringWithFormat:@"^(\\s+)(%%[\\w.-]+) = load (.+?), \\3 addrspace\\(2\\)\\* %@(?![\\w.-])(, align \\d+)?[^\\n]*$", esc(pointer)];
+            text = sub(text, load, M, ^NSString *(NSArray<NSString *> *l) {
+                NSString *in = l[1], *to = l[2], *T = l[3], *align = l.count > 4 ? l[4] : @"", *IT = p[2], *index = p[3], *tail = p[4];
+                NSMutableString *out = [NSMutableString new]; NSString *last = nil; NSUInteger id_ = n++;
+                for (NSInteger k = 0; k < N; k++) {
+                    NSString *value = N == 1 ? to : [NSString stringWithFormat:@"%%wexa%lu.%ld", id_, k];
+                    [out appendFormat:@"%@%@%@ = load %@, %@ addrspace(2)* getelementptr inbounds (%@, %@ addrspace(2)* %@, i64 0, i64 %ld%@)%@", k ? @"\n" : @"", in, value, T, T, A, A, name, k, tail, align];
+                    if (k) {
+                        NSString *chosen = k == N - 1 ? to : [NSString stringWithFormat:@"%%wexs%lu.%ld", id_, k];
+                        [out appendFormat:@"\n%@%%wexc%lu.%ld = icmp eq %@ %@, %ld\n%@%@ = select i1 %%wexc%lu.%ld, %@ %@, %@ %@", in, id_, k, IT, index, k, in, chosen, id_, k, T, value, T, last];
+                        last = chosen;
+                    } else last = value;
+                }
+                return out;
+            });
+        }
+    }
+    return text;
+}
+static void optimize(V module, const char *passes) {
+    V options = L.CreatePassBuilderOptions();
+    V error = L.RunPasses(module, passes, nullptr, options); L.DisposePassBuilderOptions(options);
+    if (error) fail([NSString stringWithFormat:@"%s: %s", passes, L.GetErrorMessage(error)]);
+}
 // the function's bitcode with what it takes from dynamic libraries linked in, or nil when it takes nothing
 static NSData *statically(Job &job, NSData *old, NSString *name, NSData *(^dylib)(NSString *)) {
     V ctx = job.context(), user = parseBitcode(ctx, old);
     NSString *text = irOf(user);
     bool calls = has(text, @"@air.dyld_"), bound = has(text, @"!air.global_bindings");
-    if (!calls && !bound) return nil;
+    if (!calls && !bound && !addressTable(user)) return nil;
     NSMutableSet *original = [NSMutableSet new];
     for (const Func &f : functions(user)) if (!f.declaration) [original addObject:f.name];
     NSMutableOrderedSet *names = [NSMutableOrderedSet new], *symbols = [NSMutableOrderedSet new];
@@ -834,10 +899,15 @@ static NSData *statically(Job &job, NSData *old, NSString *name, NSData *(^dylib
     for (NSString *s in symbols) require(defines(user, s), [NSString stringWithFormat:@"%@: unresolved dynamic library symbol %@", name, s]);
     for (const Func &f : functions(user)) require(!f.declaration || [f.name hasPrefix:@"air."] || [f.name hasPrefix:@"llvm."] || [f.name hasPrefix:@"__air_"], [NSString stringWithFormat:@"%@: unresolved function %@", name, f.name]);
     for (const Func &f : functions(user)) if (!f.declaration && ![original containsObject:f.name]) L.SetLinkage(f.f, 8);
-    if (has(irOf(user), @"!air.global_bindings")) inlineAll(ctx, user, name);
-    V options = L.CreatePassBuilderOptions();
-    V error = L.RunPasses(user, "always-inline,globaldce", nullptr, options); L.DisposePassBuilderOptions(options);
-    if (error) fail([NSString stringWithFormat:@"inline: %s", L.GetErrorMessage(error)]);
+    bool tables = addressTable(user) != nil;
+    if (tables || has(irOf(user), @"!air.global_bindings")) inlineAll(ctx, user, name);
+    optimize(user, tables ? "always-inline,function(instcombine),globaldce" : "always-inline,globaldce");
+    if (addressTable(user)) {
+        user = parseIR(ctx, choose(irOf(user)), @"address tables");
+        optimize(user, "function(instsimplify,adce),globaldce");
+        if (NSString *table = addressTable(user)) if (!getenv("WEXRT_ALLOW_ADDRESS_TABLES"))
+            fail([NSString stringWithFormat:@"%@: constant data holding addresses (%@) is used in a way this GPU cannot have", name, table]);
+    }
     user = parseIR(ctx, asArguments(usedBindings(irOf(user), name), name), @"global bindings");
     char *message = nullptr;
     if (L.VerifyModule(user, 2, &message)) fail([NSString stringWithFormat:@"%@: linked module does not verify: %s", name, message]);
@@ -853,13 +923,6 @@ static uint32_t u32(NSData *b, size_t at) { require(at + 4 <= b.length, @"metall
 static void put64(NSMutableData *b, size_t at, uint64_t v) { require(at + 8 <= b.length, @"metallib out of range"); memcpy((char *)b.mutableBytes + at, &v, 8); }
 static NSData *slice(NSData *b, size_t at, size_t length) { require(at <= b.length && length <= b.length - at, @"metallib out of range"); return [b subdataWithRange:NSMakeRange(at, length)]; }
 
-// ---- constant data holding addresses. Nothing writes those addresses (no relocation on this GPU): they read as zero.
-static bool holdsAddress(V c, int depth) {
-    if (L.IsAGlobalValue(c)) return true;
-    int n = depth < 16 ? L.GetNumOperands(c) : 0;
-    for (int i = 0; i < n; i++) if (holdsAddress(L.GetOperand(c, i), depth + 1)) return true;
-    return false;
-}
 NSString *wexAddressTable(NSData *library) {
     @try {
         try {
@@ -872,12 +935,7 @@ NSString *wexAddressTable(NSData *library) {
                 if ((size_t)(end - p) < (size_t)h[2] + h[3] || !h[3]) break;
                 Job job; job.log = [NSMutableString new];
                 V m = parseBitcode(job.context(), [NSData dataWithBytesNoCopy:(void *)p length:h[2] + h[3] freeWhenDone:NO]);
-                for (V g = L.GetFirstGlobal(m); g; g = L.GetNextGlobal(g)) {
-                    size_t n = 0; const char *s = L.GetValueName2(g, &n);
-                    if (!strncmp(s, "llvm.", 5) || !strncmp(s, "air.", 4) || L.IsDeclaration(g) || !L.GetFirstUse(g)) continue;
-                    V init = L.GetInitializer(g);
-                    if (init && holdsAddress(init, 0)) return [NSString stringWithUTF8String:s] ?: @"?";
-                }
+                if (NSString *table = addressTable(m)) return table;
                 p += h[2] + h[3];
             }
         } catch (const std::exception &e) { }

@@ -58,6 +58,53 @@ static int refused(NSString *name, NSString *s, NSArray *uses) {
     printf("%-9s %s\n", name.UTF8String, ok ? "refused as it should be" : l ? "WRONG: the library was accepted" : e.localizedDescription.UTF8String);
     return !ok;
 }
+// global bindings of every kind, read by a kernel and by a vertex and a fragment shader
+static int boundTextures(id<MTLCommandQueue> q, int salt, BOOL run) {
+    id<MTLLibrary> l = source([NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant texture2d<int> table [[texture(2)]]; constant texture2d<int, access::write> sink [[texture(3)]];\n"
+        "constant sampler chosen [[sampler(1)]]; device const int * constant extra [[buffer(3)]];\n"
+        "kernel void k(uint i [[thread_position_in_grid]]) { sink.write(int4(table.sample(chosen, float2((i + 0.5) / 8 + 1, 0.5)).x * 1000 + extra[i & 3] + %d), uint2(i, 0)); }\n"
+        "struct O { float4 p [[position]]; int add; };\n"
+        "vertex O v(uint i [[vertex_id]]) { O o; o.p = float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); o.add = extra[3]; return o; }\n"
+        "fragment int f(O o [[stage_in]]) { return table.read(uint2(uint(o.p.x) & 7, 0)).x * 100 + o.add + extra[uint(o.p.y) & 3] + %d; }", salt, salt], nil, nil);
+    NSError *e = nil;
+    MTLComputePipelineReflection *r = nil;
+    id<MTLComputePipelineState> s = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"k"] options:MTLPipelineOptionBindingInfo reflection:&r error:&e];
+    if (!s) die(@"textures", e);
+    MTLRenderPipelineDescriptor *rp = [MTLRenderPipelineDescriptor new]; rp.vertexFunction = [l newFunctionWithName:@"v"]; rp.fragmentFunction = [l newFunctionWithName:@"f"];
+    rp.colorAttachments[0].pixelFormat = MTLPixelFormatR32Sint;
+    MTLRenderPipelineReflection *rr = nil;
+    id<MTLRenderPipelineState> rs = [d newRenderPipelineStateWithDescriptor:rp options:MTLPipelineOptionBindingInfo reflection:&rr error:&e];
+    if (!rs) die(@"textures render", e);
+    if (r.bindings.count < 4 || rr.vertexBindings.count < 1 || rr.fragmentBindings.count < 2) { puts("STOP: a pipeline lost global bindings; not executing it"); exit(1); }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Sint width:8 height:1 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> table = [d newTextureWithDescriptor:td], sink = [d newTextureWithDescriptor:td];
+    int values[8], got[8]; for (int i = 0; i < 8; i++) values[i] = i * 13 + 2;
+    [table replaceRegion:MTLRegionMake2D(0, 0, 8, 1) mipmapLevel:0 withBytes:values bytesPerRow:32];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.sAddressMode = MTLSamplerAddressModeRepeat;
+    id<MTLSamplerState> sampler = [d newSamplerStateWithDescriptor:sd];
+    static const int extra[4] = {31, 41, 59, 26};
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Sint width:16 height:16 mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> target = [d newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor]; pass.colorAttachments[0].texture = target; pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> k = [c computeCommandEncoder];
+    [k setComputePipelineState:s]; [k setTexture:table atIndex:2]; [k setTexture:sink atIndex:3]; [k setSamplerState:sampler atIndex:1]; [k setBytes:extra length:sizeof extra atIndex:3];
+    [k dispatchThreads:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 1, 1)]; [k endEncoding];
+    id<MTLRenderCommandEncoder> x = [c renderCommandEncoderWithDescriptor:pass];
+    [x setRenderPipelineState:rs]; [x setVertexBytes:extra length:sizeof extra atIndex:3]; [x setFragmentBytes:extra length:sizeof extra atIndex:3]; [x setFragmentTexture:table atIndex:2];
+    [x drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [x endEncoding];
+    if (!run) { puts("textures  pipelines and encoding ok (not executed)"); return 0; }
+    [c commit]; [c waitUntilCompleted];
+    if (c.status != MTLCommandBufferStatusCompleted) die(@"textures", c.error);
+    [sink getBytes:got bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 1) mipmapLevel:0];
+    int wrong = 0;
+    for (int i = 0; i < 8; i++) wrong += got[i] != values[i] * 1000 + extra[i & 3] + salt;
+    int pixels[256], bad = 0; [target getBytes:pixels bytesPerRow:64 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];
+    for (int y = 0; y < 16; y++) for (int i = 0; i < 16; i++) bad += pixels[y * 16 + i] != values[i & 7] * 100 + extra[3] + extra[y & 3] + salt;
+    printf("textures  kernel values 8, wrong %d; vertex and fragment pixels 256, wrong %d\n", wrong, bad);
+    return wrong || bad;
+}
 static int pick(int x) { const int t[4] = {7, 11, 13, 17}; return t[x & 3]; }
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -104,11 +151,27 @@ int main(int argc, char **argv) {
             "__attribute__((noinline)) static int plus(int x) { return x + extra[x & 3]; }\nkernel void other(device int *out [[buffer(0)]]) { out[0] = extra[0]; }\n"
             "kernel void k(device const int *in [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = plus(in[i]) * *scale + %d; }", salt], nil, nil), nil,
             ^int(int x) { const int t[4] = {31, 41, 59, 26}; return (x + t[x & 3]) * 1000 + salt; }, run);
-        // constant tables of addresses: the program's own, and one that comes with a dynamic library
-        NSString *addresses = [NSString stringWithFormat:@"constant int one = %d, two = 200; constant int * constant addresses[2] = {&one, &two};\n", salt];
-        bad += refused(@"address table", [addresses stringByAppendingString:@"kernel void k(device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = *addresses[i & 1]; }"], nil);
-        id<MTLDynamicLibrary> ay = dynamic(source([addresses stringByAppendingString:@"int pointed(int i) { return *addresses[i & 1]; }"], [NSString stringWithFormat:@"@executable_path/addr%d.metallib", salt], nil));
-        bad += refused(@"dylib address table", @"int pointed(int);\nkernel void k(device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = pointed(i); }", @[ay]);
+        // textures and a sampler bound to globals, in a kernel
+        bad += boundTextures(q, salt, run);
+        // constant tables of addresses indexed at run time: rewritten as a choice among their elements
+        NSString *addresses = [NSString stringWithFormat:@"constant int one = %d, two = 200, three = 300; constant int r1[3] = {1, 2, 3}, r2[2] = {4, 5};\n"
+            "constant int * constant addresses[3] = {&one, &two, &three}; constant int * constant rows[2] = {r1, &r2[1]};\n"
+            "struct E { constant int *p; int n; }; constant E entries[2] = {{r1, 3}, {r2, 2}};\n"
+            "__attribute__((noinline)) static int helper(constant int * constant *t, uint i) { return *t[i]; }\n", salt];
+        NSString *head = @"kernel void k(device const int *in [[buffer(0)]], device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { uint v = uint(in[i] + 5000); ";
+        int (^third)(uint) = ^int(uint v) { const int t[3] = {salt, 200, 300}; return t[v % 3]; };
+        bad += kernelCase(q, @"table", source([NSString stringWithFormat:@"%@%@ out[i] = *addresses[v %% 3] * 100 + rows[v & 1][0]; }", addresses, head], nil, nil), nil,
+            ^int(int x) { uint v = x + 5000; return third(v) * 100 + (v & 1 ? 5 : 1); }, run);
+        bad += kernelCase(q, @"struct", source([NSString stringWithFormat:@"%@%@ E e = entries[v & 1]; out[i] = e.p[v %% e.n] * 10 + e.n; }", addresses, head], nil, nil), nil,
+            ^int(int x) { uint v = x + 5000; return v & 1 ? (v % 2 ? 5 : 4) * 10 + 2 : (int)(v % 3 + 1) * 10 + 3; }, run);
+        bad += kernelCase(q, @"helper", source([NSString stringWithFormat:@"%@%@ out[i] = helper(addresses, v %% 3); }", addresses, head], nil, nil), nil,
+            ^int(int x) { return third(x + 5000); }, run);
+        bad += kernelCase(q, @"loop", source([NSString stringWithFormat:@"%@%@ int t = 0; for (uint j = 0; j <= v %% 3; j++) t += *addresses[j]; out[i] = t; }", addresses, head], nil, nil), nil,
+            ^int(int x) { int t = 0; for (uint j = 0; j <= (uint)(x + 5000) % 3; j++) t += third(j); return t; }, run);
+        id<MTLDynamicLibrary> ay = dynamic(source([addresses stringByAppendingString:@"int pointed(uint i) { return *addresses[i % 3]; }"], [NSString stringWithFormat:@"@executable_path/addr%d.metallib", salt], nil));
+        bad += kernelCase(q, @"dylib tab", source([NSString stringWithFormat:@"int pointed(uint);\n%@ out[i] = pointed(v); }", head], nil, @[ay]), nil, ^int(int x) { return third(x + 5000); }, run);
+        // two indices known only at run time: not rewritten, so refused
+        bad += refused(@"2-d table", [addresses stringByAppendingString:@"constant int * constant grid[2][2] = {{&one, &two}, {&three, &one}};\nkernel void k(device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = *grid[i & 1][(i >> 1) & 1]; }"], nil);
         // from a fragment shader
         id<MTLLibrary> r = source(@"int twice(int);\nvertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
             "fragment int f(float4 p [[position]]) { return twice(int(p.y) * 64 + int(p.x)); }", nil, @[by]);

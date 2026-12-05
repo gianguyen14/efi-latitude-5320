@@ -1,0 +1,44 @@
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal; using namespace raytracing;
+struct Ray { float4 o, d; };
+struct Hit { float t; int prim, inst, pad; };
+kernel void many(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data> x;
+    auto h = x.intersect(r, a);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : 0, 0};
+}
+kernel void query(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersection_params p;
+    intersection_query<triangle_data> q(r, a, p);
+    while (q.next()) if (q.get_candidate_intersection_type() == intersection_type::triangle) q.commit_triangle_intersection();
+    bool none = q.get_committed_intersection_type() == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : q.get_committed_distance(), none ? -1 : int(q.get_committed_primitive_id()), none ? -1 : 0, 0};
+}
+kernel void inst(instance_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data, instancing> x;
+    auto h = x.intersect(r, a);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.instance_id), 0};
+}
+kernel void plain(device float *o [[buffer(0)]], uint i [[thread_position_in_grid]]) { o[i] = i; }
+kernel void box(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], const device float4 *spheres [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersection_query<> q(r, a);
+    float best = 100.0;
+    while (q.next()) {
+        if (q.get_candidate_intersection_type() != intersection_type::bounding_box) continue;
+        float4 s = spheres[q.get_candidate_primitive_id()];
+        float3 oc = r.origin - s.xyz;
+        float A = dot(r.direction, r.direction), B = dot(oc, r.direction), C = dot(oc, oc) - s.w * s.w, D = B * B - A * C;
+        if (D < 0) continue;
+        float t = (-B - sqrt(D)) / A;
+        if (t > 0 && t < best) { best = t; q.commit_bounding_box_intersection(t); }
+    }
+    bool none = q.get_committed_intersection_type() == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : q.get_committed_distance(), none ? -1 : int(q.get_committed_primitive_id()), none ? -1 : 0, 0};
+}

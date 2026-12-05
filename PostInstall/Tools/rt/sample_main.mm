@@ -2,6 +2,7 @@
 // window. SPHERES=0 turns the sample's custom intersection functions off (useIntersectionFunctions:NO). See sample.sh.
 //   sample check            create the ray tracing pipeline only, nothing is sent to the GPU
 //   sample <out.png>        render 120 frames on the GPU and save the accumulated image
+//   sample                  render until the window is closed (how the .app from "sample.sh app" starts)
 #import <Cocoa/Cocoa.h>
 #import <MetalKit/MetalKit.h>
 #import <ImageIO/ImageIO.h>
@@ -29,11 +30,11 @@ static void save(id<MTLDevice> d, id<MTLCommandQueue> q, id<MTLTexture> t, const
 }
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout, NULL);
-    if (argc < 2) return 2;
+    const bool show = argc < 2;
     id<MTLDevice> d = MTLCreateSystemDefaultDevice();
     if (!d.supportsRaytracing) { printf("supportsRaytracing is NO (shim missing)\n"); return 3; }
     const bool custom = !getenv("SPHERES") || strcmp(getenv("SPHERES"), "0");
-    if (!strcmp(argv[1], "check")) {
+    if (!show && !strcmp(argv[1], "check")) {
         NSError *e = nil; id<MTLLibrary> l = [d newDefaultLibrary];
         uint32_t stride = 32; bool use = custom;
 #ifdef SUPPORTS_METAL_3
@@ -67,21 +68,23 @@ int main(int argc, char **argv) { @autoreleasepool {
         _exit(0);
     }
     [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, W, H) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(100, 100, W, H) styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
     MTKView *view = [[MTKView alloc] initWithFrame:NSMakeRect(0, 0, W, H) device:d];
     view.colorPixelFormat = MTLPixelFormatRGBA16Float; view.paused = YES; view.enableSetNeedsDisplay = NO; view.autoResizeDrawable = NO; view.drawableSize = CGSizeMake(W, H);
-    win.contentView = view; win.title = @"Apple ray tracing sample (software)"; [win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
+    win.releasedWhenClosed = NO; win.contentView = view; win.title = @"Apple ray tracing sample (software)"; [win makeKeyAndOrderFront:nil]; [NSApp activateIgnoringOtherApps:YES];
     Scene *scene = [Scene newInstancedCornellBoxSceneWithDevice:d useIntersectionFunctions:custom];
     Renderer *r = [[Renderer alloc] initWithDevice:d scene:scene];
     printf("scene and acceleration structures built\n");
     [r mtkView:view drawableSizeWillChange:CGSizeMake(W, H)]; view.delegate = r;
     id<MTLCommandQueue> q = [r valueForKey:@"_queue"];
-    CFTimeInterval start = CACurrentMediaTime();
-    for (int i = 0; i < FRAMES; i++) { @autoreleasepool {
+    CFTimeInterval start = CACurrentMediaTime(), mark = start; int drawn = 0;
+    for (int i = 0; show ? win.visible || win.miniaturized : i < FRAMES; i++) { @autoreleasepool {
         CFTimeInterval t = CACurrentMediaTime(); [view draw];
         NSEvent *ev; while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES])) [NSApp sendEvent:ev];
         if (CACurrentMediaTime() - t > 5) { printf("STOP: frame %d took more than 5 s\n", i); _exit(1); }
+        if (show && ++drawn && t - mark >= 1) { win.title = [NSString stringWithFormat:@"Ray tracing (software): %.1f ms/frame, frame %d", (t - mark) * 1000 / drawn, i]; mark = t; drawn = 0; }
     }}
+    if (show) _exit(0);
     id<MTLCommandBuffer> last = [q commandBuffer]; [last commit]; [last waitUntilCompleted];
     printf("%d frames, %.1f ms per frame\n", FRAMES, (CACurrentMediaTime() - start) * 1000 / FRAMES);
     NSArray *targets = nil; Ivar iv = class_getInstanceVariable(Renderer.class, "_accumulationTargets");

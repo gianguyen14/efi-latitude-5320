@@ -7,8 +7,11 @@
 #import <zlib.h>
 #import "builder_fix.h"
 static IMP replace(Class c, SEL s, id block) {
-    Method m = class_getInstanceMethod(c, s);
-    return m ? method_setImplementation(m, imp_implementationWithBlock(block)) : NULL;
+    Method m = class_getInstanceMethod(c, s);   // may be inherited: override it on c only
+    if (!m) return NULL;
+    IMP old = method_getImplementation(m);
+    class_replaceMethod(c, s, imp_implementationWithBlock(block), method_getTypeEncoding(m));
+    return old;
 }
 // Intersection function tables without function pointers (see tables.py): the table is a buffer holding function ids
 // and the buffers bound to it, the functions are linked into the pipeline's kernel, so pipelines need no linking.
@@ -49,6 +52,7 @@ static void functionTables(id<MTLDevice> d) {
     NSError *err = nil;
     id<MTLLibrary> l = [d newLibraryWithSource:@"kernel void wexrt_probe() {}" options:nil error:&err];
     id<MTLComputePipelineState> any = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"wexrt_probe"] error:&err];
+    if (!any) { fprintf(stderr, "rtshim: function tables left unsupported: %s\n", err.localizedDescription.UTF8String); return; }
     Class pc = object_getClass(any); SEL hs = @selector(functionHandleWithFunction:), ts = @selector(newIntersectionFunctionTableWithDescriptor:);
     IMP oh = method_getImplementation(class_getInstanceMethod(pc, hs));
     class_replaceMethod(pc, hs, imp_implementationWithBlock(^id(id self, id<MTLFunction> f) {
@@ -84,6 +88,9 @@ static void functionTables(id<MTLDevice> d) {
             ((void (*)(id, SEL, id, NSUInteger))ou)(self, use, [r isKindOfClass:WexTable.class] ? ((WexTable *)r).buffer : r, u); }), method_getTypeEncoding(m)); }
     }
 }
+static void tablesOnce(id<MTLDevice> d) {   // needs a working device and compiles a probe: only for ray tracing programs
+    static dispatch_once_t once; dispatch_once(&once, ^{ functionTables(d); });
+}
 static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib) {
     SEL s = NSSelectorFromString(@"libraryDataContents");
     if (!lib || ![(id)lib respondsToSelector:s]) return lib;
@@ -91,13 +98,11 @@ static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib) {
     if (!n) return lib;
     NSError *e = nil; id<MTLLibrary> out = fromBytes(device, n, &e);
     if (!out) fprintf(stderr, "rtshim: linked library did not load: %s\n", e.localizedDescription.UTF8String);
+    if (out) tablesOnce(device);
     return out ?: lib;
 }
-__attribute__((constructor)) static void install(void) { @autoreleasepool {
-    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return;
-    Class c = object_getClass(d);
-    allowBuilderPipelines(d);
-    functionTables(d);
+static void install(Class c) {
+    allowBuilderPipelinesOn(c);
     replace(c, @selector(supportsRaytracing), ^BOOL(id self) { return YES; });
     replace(c, @selector(supportsRaytracingFromRender), ^BOOL(id self) { return YES; });
     SEL data = @selector(newLibraryWithData:error:);
@@ -124,4 +129,29 @@ __attribute__((constructor)) static void install(void) { @autoreleasepool {
     });
     SEL def = @selector(newDefaultLibrary);
     __block IMP odef = replace(c, def, ^id(id self) { return relinked(self, ((id (*)(id, SEL))odef)(self, def)); });
+    SEL file = @selector(newLibraryWithFile:error:);
+    __block IMP ofile = replace(c, file, ^id(id self, NSString *p, NSError **e) {
+        id lib = ((id (*)(id, SEL, id, NSError **))ofile)(self, file, p, e);
+        return lib && ![p hasPrefix:@"/System/"] ? relinked(self, lib) : lib;
+    });
+    SEL bundle = @selector(newDefaultLibraryWithBundle:error:);
+    __block IMP obundle = replace(c, bundle, ^id(id self, NSBundle *b, NSError **e) {
+        id lib = ((id (*)(id, SEL, id, NSError **))obundle)(self, bundle, b, e);
+        return lib && ![b.bundlePath hasPrefix:@"/System/"] ? relinked(self, lib) : lib;
+    });
+}
+#ifdef WEXDRIVER
+// Built into a copy of the driver bundle (see bundle.sh): runs while the driver loads, before any device exists.
+__attribute__((constructor)) static void start(void) { @autoreleasepool {
+    // the compositor never traces rays; leave it exactly as it is
+    if (!strcmp(getprogname(), "WindowServer") || !strcmp(getprogname(), "loginwindow") || getenv("WEXRT_DISABLE")) return;
+    Class c = NSClassFromString(@"MTLIGAccelDevice");
+    if (!c) { fprintf(stderr, "wexrt: no MTLIGAccelDevice, ray tracing left off\n"); return; }
+    install(c);
+    if (getenv("RTVERBOSE")) fprintf(stderr, "wexrt: ray tracing added to %s\n", class_getImageName(c));
 }}
+#else
+__attribute__((constructor)) static void start(void) { @autoreleasepool {
+    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (d) install(object_getClass(d));
+}}
+#endif

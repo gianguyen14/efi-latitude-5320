@@ -1,12 +1,13 @@
 #!/bin/sh
 # An ordinary ray tracing program (compiles its own source, checks supportsRaytracing) run with rtshim inserted.
 #   sh app.sh                compile and encode only (safe)
+#   NATIVE=1 sh app.sh ...   the same with the linker built into the shim (no python)
 #   sh app.sh run [case...]  execute on the GPU, every ray checked against the CPU (can hang the GPU, save your work)
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d /tmp/rtapp.XXXXXX)
 trap 'rm -rf "$out"' EXIT
-clang -fobjc-arc -O2 -dynamiclib -framework Metal -framework Foundation "-DRTDIR=\"$here\"" "$here/rtshim.m" -lz -o "$out/rtshim.dylib" || exit 1
+sh "$here/build-shim.sh" "$out/rtshim.dylib" ${NATIVE:+native} || exit 1
 clang -fobjc-arc -O2 -DPLAIN -framework Metal -framework Foundation "$here/rt_cases.m" -o "$out/program" || exit 1
 echo "without the shim:"; "$out/program" "$here/cases/all.metal" many | grep -v '^build'
 echo "with the shim:"

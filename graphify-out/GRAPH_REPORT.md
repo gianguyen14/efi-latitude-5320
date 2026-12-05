@@ -1,18 +1,18 @@
 # Graph Report - efi-latitude-5320  (2026-12-05)
 
 ## Corpus Check
-- 127 files · ~55,378 words
+- 138 files · ~64,006 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 176 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
-- WARNING: 176 of 306 files seen (58%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
+- WARNING: 176 of 317 files seen (56%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 722 nodes · 1003 edges · 71 communities (30 shown, 41 thin omitted)
+- 764 nodes · 1060 edges · 83 communities (34 shown, 49 thin omitted)
 - Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 50 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `0b353e4d`
+- Built from commit: `8caf8189`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -20,14 +20,14 @@
 - subprocess
 - WhateverXe GPU and Boot-args
 - WexTable
-- query.metal
-- Swift Tools and WhateverXe Probes
+- Hit
+- vtransfer_check.swift
 - CPU Power Limit (PL1/ECDPTF)
 - install_wa3.sh
 - EFI folder structure
 - hang_repro.swift
 - mtlleak_check.swift
-- smcsensors.c
+- vtbgra.c
 - metal_raytracing
 - btpin.c
 - Audio (AppleALC)
@@ -78,7 +78,7 @@
 - all.metal
 - box.metal
 - motion.metal
-- Hit
+- esp.sh
 - inst.metal
 - Ray
 - render.metal
@@ -86,8 +86,18 @@
 - app.sh
 - primdata.metal
 - curve.metal
-- Hit
+- primgeo.metal
+- system.sh
 - bench.sh
+- cpuclock.c
+- build-shim.sh
+- native.sh
+- sandbox.sh
+- searched
+- smcsensors.c
+- airplayfix.sh
+- bundle.sh
+- redirect.sh script
 
 ## God Nodes (most connected - your core abstractions)
 1. `lower()` - 17 edges
@@ -97,9 +107,9 @@
 5. `WhateverXe.kext` - 9 edges
 6. `main()` - 8 edges
 7. `my_create()` - 8 edges
-8. `EFI folder structure` - 8 edges
-9. `read()` - 7 edges
-10. `Boot-args table` - 7 edges
+8. `searched()` - 8 edges
+9. `EFI folder structure` - 8 edges
+10. `read()` - 7 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `freezewatch.sh` --references--> `sample()`  [INFERRED]
@@ -124,35 +134,35 @@
 - **GPU reset storm fix set** — handoff_context_wexnoposh, handoff_context_wexleakfix, handoff_context_wexteardownfix, handoff_context_wexnoccs [EXTRACTED 0.85]
 - **XMM 7360 modem probe/decode tools** — postinstall_tools_xmm_xmm_decode, postinstall_tools_xmm_xmm_psi, postinstall_tools_xmm_xmm_regs, postinstall_tools_xmm_xmm_reset [EXTRACTED 0.85]
 
-## Communities (71 total, 41 thin omitted)
+## Communities (83 total, 49 thin omitted)
 
 ### Community 0 - "subprocess"
-Cohesion: 0.05
-Nodes (43): freezewatch.sh, S0ixStandby PMC page, S0ixStandby kext, OpenCore config.plist, sleep_power_test.py, IOPMDeepIdleSupported (Deep Idle), SSDT-DEEPIDLE.dsl, ACPI Patch PEPD._STA to XSTA (+35 more)
+Cohesion: 0.06
+Nodes (37): freezewatch.sh, OpenCore config.plist, sleep_power_test.py, WEXXmmProbe property, WEXXmmPsi property, xmm_regs.py, WEXXmmReset property, line() (+29 more)
 
 ### Community 1 - "WhateverXe GPU and Boot-args"
 Cohesion: 0.07
-Nodes (31): amfi_get_out_of_my_way=0x1, AppleIntelTGLCompat, Boot-args table, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, amfi_get_out_of_my_way=0x1 (+23 more)
+Nodes (32): amfi_get_out_of_my_way=0x1, AppleIntelTGLCompat, Boot-args table, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, amfi_get_out_of_my_way=0x1 (+24 more)
 
 ### Community 2 - "WexTable"
 Cohesion: 0.10
-Nodes (9): WexHandle, WexTable, -putat, -setBufferoffsetatIndex, -setBuffersoffsetswithRange, -setFunctionatIndex, -setFunctionswithRange, -setOpaqueTriangleIntersectionFunctionWithSignatureatIndex (+1 more)
+Nodes (10): WexHandle, WexTable, -putat, -setBufferoffsetatIndex, -setBuffersoffsetswithRange, -setFunctionatIndex, -setFunctionswithRange, -setOpaqueTriangleIntersectionFunctionWithSignatureatIndex (+2 more)
 
-### Community 3 - "query.metal"
-Cohesion: 0.15
-Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
+### Community 3 - "Hit"
+Cohesion: 0.40
+Nodes (5): Hit, inst, pad, prim, t
 
-### Community 4 - "Swift Tools and WhateverXe Probes"
+### Community 4 - "vtransfer_check.swift"
 Cohesion: 0.06
 Nodes (24): CoreGraphics, CoreMedia, CoreVideo, WEXRaplProbe property, WhateverXe kext, AppleIntelTGLGraphicsVADriver crash with 420v scaling, -wexgvanoassert, PostInstall/Tools (+16 more)
 
 ### Community 5 - "CPU Power Limit (PL1/ECDPTF)"
-Cohesion: 0.08
-Nodes (20): config.plist (ACPI/Add), cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, Dell EC DPTF client (ECDV.DPST), SSDT-ECDPTF.dsl, SSDT-PL1.dsl (+12 more)
+Cohesion: 0.06
+Nodes (26): config.plist (ACPI/Add), cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, S0ixStandby PMC page, S0ixStandby kext, IOPMDeepIdleSupported (Deep Idle) (+18 more)
 
 ### Community 7 - "EFI folder structure"
 Cohesion: 0.05
-Nodes (41): BIOS defaults restore procedure, Block Sleep Disabled, Fastboot = Thorough, SATA/NVMe Operation = AHCI/NVMe, Secure Boot Disabled, SpeedStep / Speed Shift Enabled, VT-d Enabled, SK hynix BC711 NVMe (+33 more)
+Nodes (40): BIOS defaults restore procedure, Block Sleep Disabled, Fastboot = Thorough, SATA/NVMe Operation = AHCI/NVMe, Secure Boot Disabled, SpeedStep / Speed Shift Enabled, VT-d Enabled, SK hynix BC711 NVMe (+32 more)
 
 ### Community 8 - "hang_repro.swift"
 Cohesion: 0.05
@@ -162,9 +172,9 @@ Nodes (23): AppKit, AVFoundation, Foundation, Metal, timed(), pct(), run(), deco
 Cohesion: 0.14
 Nodes (15): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), alert(), append(), sample(), freezewatch.sh script (+7 more)
 
-### Community 10 - "smcsensors.c"
-Cohesion: 0.05
-Nodes (18): powermetrics, AppleSMC, ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script, my_create(), my_cwo() (+10 more)
+### Community 10 - "vtbgra.c"
+Cohesion: 0.21
+Nodes (3): my_create(), my_cwo(), patched()
 
 ### Community 11 - "metal_raytracing"
 Cohesion: 0.21
@@ -203,7 +213,7 @@ Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 55 - "tables.py"
-Cohesion: 0.18
+Cohesion: 0.11
 Nodes (8): emulate(), call(), function_id(), one_copy_of_each_constant(), prepare(), split_args(), Unsupported, wrapper()
 
 ### Community 58 - "all.metal"
@@ -218,13 +228,13 @@ Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 Cohesion: 0.14
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
-### Community 61 - "Hit"
-Cohesion: 0.40
-Nodes (5): Hit, inst, pad, prim, t
+### Community 61 - "esp.sh"
+Cohesion: 0.39
+Nodes (7): args(), get(), put(), esp.sh script, status(), uuid(), without()
 
 ### Community 62 - "inst.metal"
-Cohesion: 0.22
-Nodes (4): k(), Ray, d, o
+Cohesion: 0.14
+Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 63 - "Ray"
 Cohesion: 0.50
@@ -242,9 +252,25 @@ Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
-### Community 70 - "Hit"
-Cohesion: 0.40
-Nodes (5): Hit, inst, pad, prim, t
+### Community 70 - "primgeo.metal"
+Cohesion: 0.15
+Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
+
+### Community 73 - "cpuclock.c"
+Cohesion: 0.19
+Nodes (6): powermetrics, now(), run(), cpulimit_probe.sh script, main(), now()
+
+### Community 79 - "searched"
+Cohesion: 0.42
+Nodes (3): answer(), property(), searched()
+
+### Community 84 - "smcsensors.c"
+Cohesion: 0.43
+Nodes (5): AppleSMC, call(), k4(), main(), rd()
+
+### Community 85 - "airplayfix.sh"
+Cohesion: 0.33
+Nodes (4): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script
 
 ## Ambiguous Edges - Review These
 - `psi_extract.py` → `xmm_psi.py`  [AMBIGUOUS]
@@ -257,23 +283,23 @@ Nodes (5): Hit, inst, pad, prim, t
   README.md · relation: conceptually_related_to
 
 ## Knowledge Gaps
-- **138 isolated node(s):** `inst`, `pad`, `prim`, `t`, `d` (+133 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 335 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **41 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **139 isolated node(s):** `WEXRT_DISABLE`, `inst`, `pad`, `prim`, `t` (+134 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 355 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **49 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `PostInstall/Tools` connect `Swift Tools and WhateverXe Probes` to `mtlleak_check.swift`?**
-  _High betweenness centrality (0.171) - this node is a cross-community bridge._
-- **What connects `inst`, `pad`, `prim` to the rest of the system?**
-  _138 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Why does `PostInstall/Tools` connect `vtransfer_check.swift` to `mtlleak_check.swift`?**
+  _High betweenness centrality (0.110) - this node is a cross-community bridge._
+- **What connects `WEXRT_DISABLE`, `inst`, `pad` to the rest of the system?**
+  _139 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `subprocess` be split into smaller, more focused modules?**
-  _Cohesion score 0.05350140056022409 - nodes in this community are weakly interconnected._
-- **Why does `WEXRaplProbe property` connect `Swift Tools and WhateverXe Probes` to `subprocess`?**
-  _High betweenness centrality (0.149) - this node is a cross-community bridge._
+  _Cohesion score 0.05822784810126582 - nodes in this community are weakly interconnected._
+- **Why does `-wexnohwdecode` connect `WhateverXe GPU and Boot-args` to `vtransfer_check.swift`?**
+  _High betweenness centrality (0.108) - this node is a cross-community bridge._
 - **Should `WhateverXe GPU and Boot-args` be split into smaller, more focused modules?**
-  _Cohesion score 0.07311827956989247 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.07056451612903226 - nodes in this community are weakly interconnected._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

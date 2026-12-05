@@ -949,24 +949,51 @@ static NSString *choose(NSString *text) {
         NSArray *g = need(text, [NSString stringWithFormat:@"^%@ = [^\\n]*?\\bconstant (\\[(\\d+) x [^\\n]*)$", esc(name)], M, @"unreadable table");
         NSString *rest = g[1]; NSUInteger depth = 0, end = 0;
         for (NSUInteger i = 0; i < rest.length && !end; i++) { unichar c = [rest characterAtIndex:i]; depth += c == '['; if (c == ']' && !--depth) end = i + 1; }
-        NSString *A = [rest substringToIndex:end]; NSInteger N = [g[2] integerValue];
-        if (N < 1 || N > 64) continue;
+        NSString *A = [rest substringToIndex:end];
         if (search(g[0], @"(?<!addrspace\\(\\d)\\)\\* @", 0)) continue;       // functions: a choice of them would be an indirect call
-        NSString *gep = [NSString stringWithFormat:@"^\\s+(%%[\\w.-]+) = getelementptr inbounds %@, %@ addrspace\\(2\\)\\* %@, i64 0, (i32|i64) (%%[\\w.-]+)((?:, i32 \\d+)*)(?:, ![^\\n]*)?$", esc(A), esc(A), esc(name)];
+        // the leading array levels of the table's type: an index into one of them may be known only at run time
+        NSMutableArray<NSNumber *> *dims = [NSMutableArray new];
+        for (NSString *level = A; ; ) {
+            NSArray *d = search(level, @"^\\[(\\d+) x (.*)\\]$", 0); if (!d) break;
+            [dims addObject:@([d[1] integerValue])]; level = d[2];
+        }
+        NSString *gep = [NSString stringWithFormat:@"^\\s+(%%[\\w.-]+) = getelementptr inbounds %@, %@ addrspace\\(2\\)\\* %@, i64 0((?:, (?:i32|i64) (?:%%[\\w.-]+|\\d+))+)(?:, ![^\\n]*)?$", esc(A), esc(A), esc(name)];
         NSMutableDictionary *geps = [NSMutableDictionary new];
-        for (NSString *line in findall(text, [NSString stringWithFormat:@"(%@)", gep], M)) { NSArray *p = need(line, gep, M, @"unreadable table index"); geps[p[1]] = p; }
+        for (NSString *line in findall(text, [NSString stringWithFormat:@"(%@)", gep], M)) { NSArray *p = need(line, gep, M, @"unreadable table index"); geps[p[1]] = p[2]; }
         for (NSString *pointer in geps) {
-            NSArray *p = geps[pointer];
+            NSArray<NSString *> *indices = [[geps[pointer] substringFromIndex:2] componentsSeparatedByString:@", "];
+            NSMutableArray<NSNumber *> *open = [NSMutableArray new];          // positions of the run-time indices
+            NSInteger N = 1; BOOL usable = YES;
+            for (NSUInteger i = 0; i < indices.count; i++) {
+                if (![[indices[i] componentsSeparatedByString:@" "][1] hasPrefix:@"%"]) continue;
+                if (i >= dims.count) { usable = NO; break; }
+                [open addObject:@(i)]; N *= dims[i].integerValue;
+                if (N > 64) { usable = NO; break; }
+            }
+            if (!usable || !open.count || N < 1) continue;
             NSString *load = [NSString stringWithFormat:@"^(\\s+)(%%[\\w.-]+) = load (.+?), \\3 addrspace\\(2\\)\\* %@(?![\\w.-])(, align \\d+)?[^\\n]*$", esc(pointer)];
             text = sub(text, load, M, ^NSString *(NSArray<NSString *> *l) {
-                NSString *in = l[1], *to = l[2], *T = l[3], *align = l.count > 4 ? l[4] : @"", *IT = p[2], *index = p[3], *tail = p[4];
+                NSString *in = l[1], *to = l[2], *T = l[3], *align = l.count > 4 ? l[4] : @"";
                 NSMutableString *out = [NSMutableString new]; NSString *last = nil; NSUInteger id_ = n++;
                 for (NSInteger k = 0; k < N; k++) {
+                    NSMutableArray *fixed = [indices mutableCopy]; NSMutableString *test = [NSMutableString new]; NSString *match = nil; NSInteger rest = k;
+                    for (NSUInteger j = open.count; j-- > 0; ) {
+                        NSUInteger at = open[j].unsignedIntegerValue; NSInteger size = dims[at].integerValue, digit = rest % size; rest /= size;
+                        NSArray *part = [indices[at] componentsSeparatedByString:@" "];
+                        fixed[at] = [NSString stringWithFormat:@"i64 %ld", digit];
+                        if (!k) continue;
+                        NSString *one = [NSString stringWithFormat:@"%%wexc%lu.%ld.%lu", id_, k, j];
+                        [test appendFormat:@"\n%@%@ = icmp eq %@ %@, %ld", in, one, part[0], part[1], digit];
+                        if (match) {
+                            NSString *both = [NSString stringWithFormat:@"%%wexb%lu.%ld.%lu", id_, k, j];
+                            [test appendFormat:@"\n%@%@ = and i1 %@, %@", in, both, match, one]; match = both;
+                        } else match = one;
+                    }
                     NSString *value = N == 1 ? to : [NSString stringWithFormat:@"%%wexa%lu.%ld", id_, k];
-                    [out appendFormat:@"%@%@%@ = load %@, %@ addrspace(2)* getelementptr inbounds (%@, %@ addrspace(2)* %@, i64 0, i64 %ld%@)%@", k ? @"\n" : @"", in, value, T, T, A, A, name, k, tail, align];
+                    [out appendFormat:@"%@%@%@ = load %@, %@ addrspace(2)* getelementptr inbounds (%@, %@ addrspace(2)* %@, i64 0, %@)%@", k ? @"\n" : @"", in, value, T, T, A, A, name, join(fixed, @", "), align];
                     if (k) {
                         NSString *chosen = k == N - 1 ? to : [NSString stringWithFormat:@"%%wexs%lu.%ld", id_, k];
-                        [out appendFormat:@"\n%@%%wexc%lu.%ld = icmp eq %@ %@, %ld\n%@%@ = select i1 %%wexc%lu.%ld, %@ %@, %@ %@", in, id_, k, IT, index, k, in, chosen, id_, k, T, value, T, last];
+                        [out appendFormat:@"%@\n%@%@ = select i1 %@, %@ %@, %@ %@", test, in, chosen, match, T, value, T, last];
                         last = chosen;
                     } else last = value;
                 }

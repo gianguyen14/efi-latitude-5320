@@ -1,18 +1,18 @@
 # Graph Report - efi-latitude-5320  (2026-12-06)
 
 ## Corpus Check
-- 172 files · ~96,932 words
+- 174 files · ~98,129 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 177 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
-- WARNING: 177 of 352 files seen (50%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
+- WARNING: 177 of 354 files seen (50%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 974 nodes · 1355 edges · 121 communities (47 shown, 74 thin omitted)
+- 977 nodes · 1356 edges · 118 communities (43 shown, 75 thin omitted)
 - Extraction: 95% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 59 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `800b02f4`
+- Built from commit: `b6b76953`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -102,7 +102,7 @@
 - S0ixStandby.kext (labrouss 0.5.4)
 - Sleep deadlock on Tiger Lake
 - btpin.c
-- builtins_ref.h
+- rendadd.sh
 - bundle.sh
 - redirect.sh
 - adapter.sh
@@ -114,14 +114,11 @@
 - check
 - mesh/run.sh
 - Picture
-- cpuclock.c
 - dylib.sh script
 - driver.sh
 - argtab.sh
 - flags.sh
 - Boot-args table
-- searched
-- airplayfix.sh
 - gpu_all.sh
 - features.sh
 - -wexnohwdecode
@@ -161,7 +158,7 @@
 - **GPU reset storm fix set** — handoff_context_wexnoposh, handoff_context_wexleakfix, handoff_context_wexteardownfix, handoff_context_wexnoccs [EXTRACTED 0.85]
 - **XMM 7360 modem probe/decode tools** — postinstall_tools_xmm_xmm_decode, postinstall_tools_xmm_xmm_psi, postinstall_tools_xmm_xmm_regs, postinstall_tools_xmm_xmm_reset [EXTRACTED 0.85]
 
-## Communities (121 total, 74 thin omitted)
+## Communities (118 total, 75 thin omitted)
 
 ### Community 0 - "subprocess"
 Cohesion: 0.05
@@ -200,8 +197,8 @@ Cohesion: 0.10
 Nodes (20): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), AppleSMC, alert(), append(), sample() (+12 more)
 
 ### Community 10 - "vtbgra.c"
-Cohesion: 0.21
-Nodes (3): my_create(), my_cwo(), patched()
+Cohesion: 0.08
+Nodes (10): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script, my_create(), my_cwo(), patched(), answer() (+2 more)
 
 ### Community 13 - "Audio (AppleALC)"
 Cohesion: 0.33
@@ -300,12 +297,8 @@ Cohesion: 0.25
 Nodes (9): USB port map, Display Sleep workaround (pmset), AppleIntelFramebuffer slow ack, pmset parameters, Sleep deadlock on Tiger Lake, USB wake assertions (2.4G receiver, 58200), Deep Idle sleep (S0ixStandby), pmset display-sleep workaround (+1 more)
 
 ### Community 86 - "btpin.c"
-Cohesion: 0.14
-Nodes (8): BlueToolFixup/BTLEAdvFixup, bluetoothd, addChunk(), main(), matches(), parsePatterns(), scan(), x86Slice()
-
-### Community 89 - "builtins_ref.h"
-Cohesion: 0.16
-Nodes (9): main(), want(), ref_from_rgb9e5(), ref_from_small(), ref_input(), ref_rg11b10(), ref_rgb9e5(), ref_small() (+1 more)
+Cohesion: 0.05
+Nodes (23): BlueToolFixup/BTLEAdvFixup, bluetoothd, powermetrics, addChunk(), main(), matches(), parsePatterns(), scan() (+15 more)
 
 ### Community 91 - "redirect.sh"
 Cohesion: 0.67
@@ -331,21 +324,9 @@ Nodes (4): CoreGraphics, CoreVideo, ms(), pct()
 Cohesion: 0.12
 Nodes (16): How, ARRAYS, GROUPS, INDIRECT, MIXED, THREADS, Picture, CELLS (+8 more)
 
-### Community 101 - "cpuclock.c"
-Cohesion: 0.21
-Nodes (6): powermetrics, now(), run(), cpulimit_probe.sh script, main(), now()
-
 ### Community 111 - "Boot-args table"
 Cohesion: 0.24
 Nodes (10): Boot-args table, Camera / video call GPU reset storm, -wexgvanoassert, WindowServer memory leak (Metal POSH buffer), -s0ixd3, VA driver crash +0x1336f3 (GVA pixel transfer), -wexleakfix / TGL POSH leak fix, -wexnoccs (+2 more)
-
-### Community 113 - "searched"
-Cohesion: 0.42
-Nodes (3): answer(), property(), searched()
-
-### Community 115 - "airplayfix.sh"
-Cohesion: 0.33
-Nodes (4): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script
 
 ### Community 119 - "-wexnohwdecode"
 Cohesion: 0.33
@@ -363,14 +344,14 @@ Nodes (6): amfi_get_out_of_my_way=0x1, amfi_get_out_of_my_way=0x1, Mirra (iPhone
 
 ## Knowledge Gaps
 - **176 isolated node(s):** `-gpuResourceID`, `-initWithLibrarybinaryDatadeviceerror`, `-conformsToProtocol`, `-forwardInvocation`, `-isKindOfClass` (+171 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 439 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **74 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 442 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **75 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `half()` connect `pack.metal` to `builtins_ref.h`?**
-  _High betweenness centrality (0.269) - this node is a cross-community bridge._
+- **Why does `half()` connect `pack.metal` to `btpin.c`?**
+  _High betweenness centrality (0.267) - this node is a cross-community bridge._
 - **What connects `-gpuResourceID`, `-initWithLibrarybinaryDatadeviceerror`, `-conformsToProtocol` to the rest of the system?**
   _176 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `subprocess` be split into smaller, more focused modules?**

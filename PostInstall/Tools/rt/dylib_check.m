@@ -170,8 +170,12 @@ int main(int argc, char **argv) {
             ^int(int x) { int t = 0; for (uint j = 0; j <= (uint)(x + 5000) % 3; j++) t += third(j); return t; }, run);
         id<MTLDynamicLibrary> ay = dynamic(source([addresses stringByAppendingString:@"int pointed(uint i) { return *addresses[i % 3]; }"], [NSString stringWithFormat:@"@executable_path/addr%d.metallib", salt], nil));
         bad += kernelCase(q, @"dylib tab", source([NSString stringWithFormat:@"int pointed(uint);\n%@ out[i] = pointed(v); }", head], nil, @[ay]), nil, ^int(int x) { return third(x + 5000); }, run);
-        // two indices known only at run time: not rewritten, so refused
-        bad += refused(@"2-d table", [addresses stringByAppendingString:@"constant int * constant grid[2][2] = {{&one, &two}, {&three, &one}};\nkernel void k(device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = *grid[i & 1][(i >> 1) & 1]; }"], nil);
+        // two indices known only at run time
+        NSString *grid = @"constant int * constant grid[2][3] = {{&one, &two, &three}, {&two, &three, &one}};\n";
+        bad += kernelCase(q, @"2-d table", source([NSString stringWithFormat:@"%@%@%@ out[i] = *grid[v & 1][(v >> 1) %% 3] + 7 * *grid[(v >> 3) & 1][2]; }", addresses, grid, head], nil, nil), nil,
+            ^int(int x) { uint v = x + 5000; const int g[2][3] = {{salt, 200, 300}, {200, 300, salt}}; return g[v & 1][(v >> 1) % 3] + 7 * g[(v >> 3) & 1][2]; }, run);
+        // more elements than are worth choosing among: refused
+        bad += refused(@"big table", [addresses stringByAppendingString:@"constant int * constant many[65] = {&one, &two};\nkernel void k(device int *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { out[i] = *many[i % 2]; }"], nil);
         // from a fragment shader
         id<MTLLibrary> r = source(@"int twice(int);\nvertex float4 v(uint i [[vertex_id]]) { return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1); }\n"
             "fragment int f(float4 p [[position]]) { return twice(int(p.y) * 64 + int(p.x)); }", nil, @[by]);

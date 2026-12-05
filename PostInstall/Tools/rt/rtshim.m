@@ -131,8 +131,9 @@ static MTLRenderPipelineDescriptor *unlinkedRender(MTLRenderPipelineDescriptor *
 #ifdef WEXNATIVE
         if (l.functions.count && originOf(stage) && fromElsewhere(stage, l.functions)) return NO;   // render stages are not linked here: let it fail
 #endif
-        for (id<MTLFunction> x in l.functions) if (x.functionType != MTLFunctionTypeIntersection && !(x.functionType == MTLFunctionTypeVisible && emulatedVisible(x.name))) return NO;
-        return l.functions.count > 0;
+        NSArray<id<MTLFunction>> *all = [l.functions ?: @[] arrayByAddingObjectsFromArray:l.binaryFunctions ?: @[]];
+        for (id<MTLFunction> x in all) if (x.functionType != MTLFunctionTypeIntersection && !(x.functionType == MTLFunctionTypeVisible && emulatedVisible(x.name))) return NO;
+        return all.count > 0;
     };
     if (![p isKindOfClass:MTLRenderPipelineDescriptor.class]) return p;
     BOOL v = ours(p.vertexLinkedFunctions, p.vertexFunction), f = ours(p.fragmentLinkedFunctions, p.fragmentFunction);
@@ -174,6 +175,17 @@ static void useMany(Class e, SEL use) {
                      : imp_implementationWithBlock(^(id self, const __unsafe_unretained id *r, NSUInteger n, NSUInteger u) { forward(self, r, n, u, 0); });
     class_replaceMethod(e, use, new, method_getTypeEncoding(m));
 }
+static char renderAddableKey;
+static id renderAddable(id state, MTLRenderPipelineDescriptor *p) {
+    if (state && [p isKindOfClass:MTLRenderPipelineDescriptor.class] && (p.supportAddingVertexBinaryFunctions || p.supportAddingFragmentBinaryFunctions))
+        objc_setAssociatedObject(state, &renderAddableKey, [p copy], OBJC_ASSOCIATION_RETAIN);
+    return state;
+}
+static MTLLinkedFunctions *grown(MTLLinkedFunctions *old, NSArray<id<MTLFunction>> *more) {
+    MTLLinkedFunctions *l = [old copy] ?: [MTLLinkedFunctions new];
+    if (more.count) l.binaryFunctions = [l.binaryFunctions ?: @[] arrayByAddingObjectsFromArray:more];
+    return l;
+}
 static void renderTables(id<MTLDevice> d, id<MTLLibrary> l, Class device) {
     NSError *err = nil;
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -192,14 +204,27 @@ static void renderTables(id<MTLDevice> d, id<MTLLibrary> l, Class device) {
     class_replaceMethod(pc, @selector(newVisibleFunctionTableWithDescriptor:stage:), imp_implementationWithBlock(^id __attribute__((ns_returns_retained))(id<MTLRenderPipelineState> self, MTLVisibleFunctionTableDescriptor *desc, MTLRenderStages stage) {
         return newTable(self.device, desc.functionCount);
     }), "@@:@Q");
+    class_replaceMethod(pc, @selector(newRenderPipelineStateWithAdditionalBinaryFunctions:error:), imp_implementationWithBlock(^id __attribute__((ns_returns_retained))(id<MTLRenderPipelineState> self, MTLRenderPipelineFunctionsDescriptor *more, NSError **e) {
+        MTLRenderPipelineDescriptor *first = objc_getAssociatedObject(self, &renderAddableKey);
+        if (!first || more.tileAdditionalBinaryFunctions.count) {
+            if (e) *e = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"wexrt: binary functions can only be added to vertex and fragment stages of a pipeline that asked for it"}];
+            return nil;
+        }
+        MTLRenderPipelineDescriptor *p = [first copy];
+        p.vertexLinkedFunctions = grown(p.vertexLinkedFunctions, more.vertexAdditionalBinaryFunctions);
+        p.fragmentLinkedFunctions = grown(p.fragmentLinkedFunctions, more.fragmentAdditionalBinaryFunctions);
+        return [self.device newRenderPipelineStateWithDescriptor:p error:e];                  // through the hooks below
+    }), "@@:@^@");
     SEL one = @selector(newRenderPipelineStateWithDescriptor:error:);
-    __block IMP o1 = replace(device, one, ^id(id self, MTLRenderPipelineDescriptor *p, NSError **e) { return ((id (*)(id, SEL, id, NSError **))o1)(self, one, unlinkedRender(p), e); });
+    __block IMP o1 = replace(device, one, ^id(id self, MTLRenderPipelineDescriptor *p, NSError **e) { return renderAddable(((id (*)(id, SEL, id, NSError **))o1)(self, one, unlinkedRender(p), e), p); });
     SEL four = @selector(newRenderPipelineStateWithDescriptor:options:reflection:error:);
-    __block IMP o4 = replace(device, four, ^id(id self, MTLRenderPipelineDescriptor *p, NSUInteger o, id *r, NSError **e) { return ((id (*)(id, SEL, id, NSUInteger, id *, NSError **))o4)(self, four, unlinkedRender(p), o, r, e); });
+    __block IMP o4 = replace(device, four, ^id(id self, MTLRenderPipelineDescriptor *p, NSUInteger o, id *r, NSError **e) { return renderAddable(((id (*)(id, SEL, id, NSUInteger, id *, NSError **))o4)(self, four, unlinkedRender(p), o, r, e), p); });
     SEL a2 = @selector(newRenderPipelineStateWithDescriptor:completionHandler:);
-    __block IMP oa = replace(device, a2, ^void(id self, MTLRenderPipelineDescriptor *p, id h) { ((void (*)(id, SEL, id, id))oa)(self, a2, unlinkedRender(p), h); });
+    __block IMP oa = replace(device, a2, ^void(id self, MTLRenderPipelineDescriptor *p, id h) { MTLRenderPipelineDescriptor *asked = [p copy];
+        ((void (*)(id, SEL, id, id))oa)(self, a2, unlinkedRender(p), ^(id state, NSError *error) { ((void (^)(id, NSError *))h)(renderAddable(state, asked), error); }); });
     SEL a3 = @selector(newRenderPipelineStateWithDescriptor:options:completionHandler:);
-    __block IMP ob = replace(device, a3, ^void(id self, MTLRenderPipelineDescriptor *p, NSUInteger o, id h) { ((void (*)(id, SEL, id, NSUInteger, id))ob)(self, a3, unlinkedRender(p), o, h); });
+    __block IMP ob = replace(device, a3, ^void(id self, MTLRenderPipelineDescriptor *p, NSUInteger o, id h) { MTLRenderPipelineDescriptor *asked = [p copy];
+        ((void (*)(id, SEL, id, NSUInteger, id))ob)(self, a3, unlinkedRender(p), o, ^(id state, id reflection, NSError *error) { ((void (^)(id, id, NSError *))h)(renderAddable(state, asked), reflection, error); }); });
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget;
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor]; pass.colorAttachments[0].texture = [d newTextureWithDescriptor:td];
     id<MTLCommandBuffer> c = [[d newCommandQueue] commandBuffer]; id<MTLRenderCommandEncoder> x = [c renderCommandEncoderWithDescriptor:pass];   // never committed

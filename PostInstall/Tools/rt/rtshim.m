@@ -9,29 +9,21 @@ static IMP replace(Class c, SEL s, id block) {
     Method m = class_getInstanceMethod(c, s);
     return m ? method_setImplementation(m, imp_implementationWithBlock(block)) : NULL;
 }
-static IMP origData;
-// the linked metallib, or nil when nothing in it uses ray tracing or linking failed
-static NSData *relink(NSData *in) {
-    if (in.length < 88 || memcmp(in.bytes, "MTLB", 4)) return nil;
-    char dir[] = "/tmp/wexrt.XXXXXX"; if (!mkdtemp(dir)) return nil;
-    NSString *base = [@(dir) stringByAppendingPathComponent:@"l"]; [in writeToFile:[base stringByAppendingString:@".metallib"] atomically:NO];
-    NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/python3"];
-    t.arguments = @[@"-I", @RTDIR "/link.py", @RTDIR, base];
-    NSMutableDictionary *env = [NSProcessInfo.processInfo.environment mutableCopy]; [env removeObjectForKey:@"DYLD_INSERT_LIBRARIES"]; t.environment = env;
-    NSPipe *pipe = [NSPipe pipe]; t.standardOutput = pipe; t.standardError = pipe;
-    NSData *out = nil;
-    if ([t launchAndReturnError:nil]) {
-        NSString *log = [[NSString alloc] initWithData:[pipe.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-        [t waitUntilExit];
-        if (t.terminationStatus) fprintf(stderr, "rtshim: linking failed, library left as it was:\n%s\n", log.UTF8String);
-        else if (![log containsString:@" linked 0 "]) out = [NSData dataWithContentsOfFile:[base stringByAppendingString:@".linked.metallib"]];
+// The Intel encoders have no function table setters (no function pointers), yet programs bind an empty table.
+// Accept nil; a real table cannot work here, so say so instead of continuing.
+static void acceptEmptyTables(id<MTLDevice> d) {
+    id<MTLCommandBuffer> c = [[d newCommandQueue] commandBuffer]; id<MTLComputeCommandEncoder> x = [c computeCommandEncoder];
+    for (NSString *name in @[@"setIntersectionFunctionTable:atBufferIndex:", @"setVisibleFunctionTable:atBufferIndex:"]) {
+        SEL s = NSSelectorFromString(name);
+        class_addMethod(object_getClass(x), s, imp_implementationWithBlock(^(id self, id table, NSUInteger i) {
+            if (table) { fprintf(stderr, "rtshim: function tables are not supported on this GPU\n"); abort(); }
+        }), "v@:@Q");
     }
-    [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
-    return out;
-}
-static id<MTLLibrary> fromBytes(id device, NSData *bytes, NSError **e) {
-    dispatch_data_t d = dispatch_data_create(bytes.bytes, bytes.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-    return ((id (*)(id, SEL, dispatch_data_t, NSError **))origData)(device, @selector(newLibraryWithData:error:), d, e);
+    Class accel = NSClassFromString(@"MTLIGAccelComputeCommandEncoder");
+    if (accel) class_addMethod(accel, NSSelectorFromString(@"setVisibleFunctionTable:atBufferIndex:"), imp_implementationWithBlock(^(id self, id table, NSUInteger i) {
+        if (table) { fprintf(stderr, "rtshim: function tables are not supported on this GPU\n"); abort(); }
+    }), "v@:@Q");
+    [x endEncoding];
 }
 static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib) {
     SEL s = NSSelectorFromString(@"libraryDataContents");
@@ -46,7 +38,9 @@ __attribute__((constructor)) static void install(void) { @autoreleasepool {
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); if (!d) return;
     Class c = object_getClass(d);
     allowBuilderPipelines(d);
+    acceptEmptyTables(d);
     replace(c, @selector(supportsRaytracing), ^BOOL(id self) { return YES; });
+    replace(c, @selector(supportsRaytracingFromRender), ^BOOL(id self) { return YES; });
     SEL data = @selector(newLibraryWithData:error:);
     origData = method_getImplementation(class_getInstanceMethod(c, data));
     replace(c, data, ^id(id self, dispatch_data_t in, NSError **e) {

@@ -1,6 +1,8 @@
 import sys,struct,hashlib,re; sys.path.insert(0, sys.argv[1]); from llvm import *
-# argv: <this directory> <path without .metallib>. Links every function of the library that uses ray tracing.
+# argv: <this directory> <path without .metallib>. Links every function of the library that uses ray tracing
+# or one of the builtins in builtins.ll, and works around one miscompiled store (fix_table_store).
 mem=dict(members(RTLIB)); ctx=user=None; listing=[]
+BUILTINS=open(sys.argv[1]+'/builtins.ll').read(); MISSING=set(re.findall(r'^define [^@\n]*@(air\.[\w.]+)\(', BUILTINS, re.M))
 SetLinkage=fn('LLVMSetLinkage',None,V,C.c_int)
 Verify=fn('LLVMVerifyModule',C.c_int,V,C.c_int,C.POINTER(C.c_char_p))
 Opts=fn('LLVMCreatePassBuilderOptions',V); Run=fn('LLVMRunPasses',V,V,C.c_char_p,V,V); EMsg=fn('LLVMGetErrorMessage',C.c_char_p,V)
@@ -49,12 +51,29 @@ def adapter(u,thunk,uret,uargs,lib,decls,body):
         [f'define {uret} @{thunk}({", ".join(f"{x} %a{i}" for i,x in enumerate(uargs))}) alwaysinline {{']+body+['}'])+'\n'
     link(user, parse_ir(ctx,text,'adapter '+thunk), 'adapter '+thunk)
 def libir(name): return ir(parse(ContextCreate(),bitcode(mem[name])))
+# The Xe compiler gets one store wrong in the helper of Apple's builder that writes the primitive data table: in the
+# block only thread 0 runs, the data offset reaches a scalar store as 0 (read back 0 on the GPU, though the copy that
+# uses the same value lands correctly). Storing offset and size as one vector gives the right table.
+HELPER=re.compile(r'^define internal fastcc void @_Z19encodePrimitiveData.*?^\}', re.M|re.S)
+PAIR=re.compile(r'^  store i32 (%\w+), i32 addrspace\(1\)\* (%\w+), align 4[^\n]*\n(  (%\w+) = load i32, [^\n]*\n)  store i32 \4, i32 addrspace\(1\)\* (%\w+), align 4[^\n]*\n', re.M)
+def fix_table_store(text, what):
+    def helper(h):
+        def pair(m):
+            for p,field in ((m[2],0),(m[5],1)):
+                assert re.search(re.escape(p)+r' = getelementptr inbounds %struct\.MTLSWBVHEncodeUniforms, [^\n]*i32 '+str(field)+r'\n', h[0]), 'unexpected table store in '+what
+            return (m[3]+f'  %wexp0 = insertelement <2 x i32> undef, i32 {m[1]}, i32 0\n  %wexp1 = insertelement <2 x i32> %wexp0, i32 {m[4]}, i32 1\n'
+                    f'  %wexpp = bitcast i32 addrspace(1)* {m[2]} to <2 x i32> addrspace(1)*\n  store <2 x i32> %wexp1, <2 x i32> addrspace(1)* %wexpp, align 4\n')
+        body,n=PAIR.subn(pair,h[0]); assert n==1, 'primitive data table store not found in '+what
+        return body
+    return HELPER.subn(helper,text)
 def constant(name): return int(re.search(r'constant i32 (\d+)', libir(name))[1])
 def lower(old, name):
-    """the function's bitcode with Apple's ray tracing linked in, or None when it uses none"""
+    """the function's bitcode with Apple's ray tracing and the missing builtins linked in, or None when it needs neither"""
     global ctx,user
     ctx=ContextCreate(); user=parse(ctx,bitcode(old))
     original={n for f,n,dc in funcs(user) if not dc}
+    text,table=fix_table_store(ir(user),name)
+    if table: ctx=ContextCreate(); user=parse_ir(ctx,text,'table store')
     ren={}; need_members=[]
     for f,n,decl in list(funcs(user)):
         if not (decl and n.startswith('air.') and 'intersect' in n): continue
@@ -64,8 +83,9 @@ def lower(old, name):
             if n=='air.get_null_intersection_function_table': continue
             sys.exit('no implementation in the runtime library for '+n)
         thunk='__wex_adapt_'+new; SetName(f,thunk.encode(),len(thunk)); ren[n]=(thunk,new,special)
-    if not ren: return None
-    print(name,'lowered',list(ren))
+    missing=[n for f,n,dc in funcs(user) if dc and n in MISSING]
+    if not ren and not missing and not table: return None
+    print(name,'lowered',list(ren)+missing+['primitive data table store']*table)
     for n,(thunk,new,special) in ren.items():
         u=ir(user); uret,uargs=signature(u,thunk)
         if special and special[1]:                       # deallocate: the query lives on the stack
@@ -97,6 +117,8 @@ def lower(old, name):
         need+=[n for n in re.findall(r'^@([\w.]+) = external', ir(user), re.M) if n in mem and n not in done]
         if not need: break
         for n in need: done.add(n); link(user, parse(ctx,bitcode(mem[n])), n); pass
+    if any(dc and n in MISSING for f,n,dc in funcs(user)):
+        link(user, parse_ir(ctx,'\n'.join(re.findall(r'^target .*$', ir(user), re.M))+'\n'+BUILTINS,'builtins'), 'builtins')
     if any(n=='air.get_null_intersection_function_table' for f,n,dc in funcs(user)):
         t='%struct._intersection_function_table_t'
         stub=(f'{chr(10).join(re.findall(r"^target .*$", ir(user), re.M))}\n{t} = type opaque\ndefine {t} addrspace(1)* @air.get_null_intersection_function_table() {{\n ret {t} addrspace(1)* null\n}}\n')

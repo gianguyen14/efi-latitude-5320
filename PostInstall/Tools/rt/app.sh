@@ -10,7 +10,7 @@ clang -fobjc-arc -O2 -dynamiclib -framework Metal -framework Foundation "-DRTDIR
 clang -fobjc-arc -O2 -DPLAIN -framework Metal -framework Foundation "$here/rt_cases.m" -o "$out/program" || exit 1
 echo "without the shim:"; "$out/program" "$here/cases/all.metal" many | grep -v '^build'
 echo "with the shim:"
-for c in many query inst refit compact box; do
+for c in many query inst refit compact box render primdata primgeo primrefit motion curve; do
     DYLD_INSERT_LIBRARIES="$out/rtshim.dylib" "$out/program" "$here/cases/all.metal" $c ${1:-} > "$out/$c.run" 2>&1; rc=$?
     grep -v '^build' "$out/$c.run"
     [ $rc -eq 0 ] || { echo "$c: exit $rc, stopping"; exit 1; }

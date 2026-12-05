@@ -1,5 +1,5 @@
 // Software ray tracing against a CPU reference: random triangle scenes, every ray checked.
-//   rt_cases <linked.metallib> <many|query|inst|refit|compact|box> [run]
+//   rt_cases <linked.metallib> <many|query|inst|refit|compact|box|render|primdata|primgeo|primrefit|motion|curve> [run]
 // Built with -DPLAIN it is an ordinary program: it checks supportsRaytracing and compiles the .metal source itself,
 // with no knowledge of the linking. That only works with rtshim.dylib inserted.
 // Without "run" everything is only encoded. "run" executes unverified GPU code and can hang the GPU.
@@ -32,7 +32,8 @@ static BOOL cross_tri(const Ray *r, const simd_float3 *v, double *t, double *mar
 int main(int argc, char **argv) { @autoreleasepool {
     setbuf(stdout, NULL);
     if (argc < 3) return 2;
-    NSString *kind = @(argv[2]); BOOL go = argc > 3 && !strcmp(argv[3], "run"), inst = [kind isEqual:@"inst"], refit = [kind isEqual:@"refit"], compact = [kind isEqual:@"compact"], box = [kind isEqual:@"box"];
+    NSString *kind = @(argv[2]); BOOL go = argc > 3 && !strcmp(argv[3], "run"), inst = [kind isEqual:@"inst"]; BOOL refit = [kind isEqual:@"refit"], compact = [kind isEqual:@"compact"], box = [kind isEqual:@"box"], render = [kind isEqual:@"render"], motion = [kind isEqual:@"motion"], curve = [kind isEqual:@"curve"], primdata = [kind hasPrefix:@"prim"], primgeo = [kind isEqual:@"primgeo"] || [kind isEqual:@"primrefit"];
+    if ([kind isEqual:@"primrefit"]) refit = YES;
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [d newCommandQueue];
 #ifdef PLAIN
     if (!d.supportsRaytracing) { printf("%s: supportsRaytracing is NO\n", argv[2]); _exit(3); }
@@ -50,6 +51,26 @@ int main(int argc, char **argv) { @autoreleasepool {
     g.vertexBuffer = [d newBufferWithBytes:v length:n * 3 * sizeof *v options:0]; g.vertexStride = sizeof *v; g.triangleCount = n;
     MTLPrimitiveAccelerationStructureDescriptor *p = [MTLPrimitiveAccelerationStructureDescriptor descriptor]; p.geometryDescriptors = @[g];
     if (refit) p.usage = MTLAccelerationStructureUsageRefit;
+    if (primdata) {   // 16 bytes per triangle; the kernel returns the first word of the hit triangle's record
+        id<MTLBuffer> pb = [d newBufferWithLength:n * 16 options:MTLResourceStorageModeShared];
+        for (int i = 0; i < n; i++) ((uint32_t *)pb.contents)[i * 4] = i * 7 + 3;
+        g.primitiveDataBuffer = pb; g.primitiveDataStride = 16; g.primitiveDataElementSize = 16;
+    }
+    // several geometries over the same triangles, the middle one with padded records (stride differs from size)
+    static const int first[4] = {0, 700, 1900, TRIS}, stride[3] = {16, 32, 16};
+    NSMutableArray<MTLAccelerationStructureTriangleGeometryDescriptor *> *parts = [NSMutableArray new];
+    void (^records)(int) = ^(int add) { for (int j = 0; j < 3; j++) { int count = first[j + 1] - first[j]; char *r = parts[j].primitiveDataBuffer.contents;
+        for (int i = 0; i < count; i++) *(uint32_t *)(r + i * stride[j]) = (first[j] + i) * 7 + add; } };
+    if (primgeo) {
+        for (int j = 0; j < 3; j++) { int count = first[j + 1] - first[j];
+            MTLAccelerationStructureTriangleGeometryDescriptor *x = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+            x.vertexBuffer = g.vertexBuffer; x.vertexBufferOffset = first[j] * 3 * sizeof(simd_float3); x.vertexStride = sizeof(simd_float3); x.triangleCount = count;
+            x.primitiveDataBuffer = [d newBufferWithLength:count * stride[j] options:MTLResourceStorageModeShared]; x.primitiveDataStride = stride[j]; x.primitiveDataElementSize = 16;
+            [parts addObject:x];
+        }
+        records(3); p.geometryDescriptors = parts;
+    }
+    int dataAdd = 3;
     enum { SPHERES = 500 };
     id<MTLBuffer> sb = [d newBufferWithLength:SPHERES * sizeof(simd_float4) options:MTLResourceStorageModeShared];
     simd_float4 *sph = sb.contents;
@@ -64,6 +85,32 @@ int main(int argc, char **argv) { @autoreleasepool {
         MTLAccelerationStructureBoundingBoxGeometryDescriptor *bg = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
         bg.boundingBoxBuffer = bb; bg.boundingBoxStride = sizeof *b; bg.boundingBoxCount = SPHERES;
         p.geometryDescriptors = @[bg];
+    }
+    simd_float3 *v1 = calloc(n * 3, sizeof *v1);   // second keyframe
+    if (motion) {
+        for (int i = 0; i < n; i++) { simd_float3 shift = simd_make_float3(rnd(-.25f, .25f), rnd(-.25f, .25f), rnd(-.1f, .1f)); for (int k = 0; k < 3; k++) v1[i * 3 + k] = v[i * 3 + k] + shift; }
+        MTLAccelerationStructureMotionTriangleGeometryDescriptor *mg = [MTLAccelerationStructureMotionTriangleGeometryDescriptor descriptor];
+        MTLMotionKeyframeData *k0 = [MTLMotionKeyframeData data], *k1 = [MTLMotionKeyframeData data];
+        k0.buffer = g.vertexBuffer; k1.buffer = [d newBufferWithBytes:v1 length:n * 3 * sizeof *v1 options:0];
+        mg.vertexBuffers = @[k0, k1]; mg.vertexStride = sizeof *v; mg.triangleCount = n;
+        p.geometryDescriptors = @[mg]; p.motionKeyframeCount = 2; p.motionStartTime = 0; p.motionEndTime = 1;
+    }
+    enum { SEGMENTS = 400 };
+    simd_float3 *cp = calloc(SEGMENTS * 2, sizeof *cp); const float radius = .03f;
+    if (curve) {
+        float rad[SEGMENTS * 2]; uint32_t first[SEGMENTS];
+        for (int i = 0; i < SEGMENTS; i++) {
+            cp[2 * i] = simd_make_float3(rnd(-1, 1), rnd(-1, 1), rnd(1, 3)); cp[2 * i + 1] = cp[2 * i] + simd_make_float3(rnd(-.3f, .3f), rnd(-.3f, .3f), rnd(-.3f, .3f));
+            rad[2 * i] = rad[2 * i + 1] = radius; first[i] = 2 * i;
+        }
+        MTLAccelerationStructureCurveGeometryDescriptor *cg = [MTLAccelerationStructureCurveGeometryDescriptor descriptor];
+        cg.controlPointBuffer = [d newBufferWithBytes:cp length:SEGMENTS * 2 * sizeof *cp options:0]; cg.controlPointStride = sizeof *cp;
+        cg.controlPointCount = SEGMENTS * 2; cg.controlPointFormat = MTLAttributeFormatFloat3;
+        cg.radiusBuffer = [d newBufferWithBytes:rad length:sizeof rad options:0]; cg.radiusStride = 4; cg.radiusFormat = MTLAttributeFormatFloat;
+        cg.indexBuffer = [d newBufferWithBytes:first length:sizeof first options:0]; cg.indexType = MTLIndexTypeUInt32;
+        cg.segmentCount = SEGMENTS; cg.segmentControlPointCount = 2;
+        cg.curveType = MTLCurveTypeRound; cg.curveBasis = MTLCurveBasisLinear; cg.curveEndCaps = MTLCurveEndCapsSphere;
+        p.geometryDescriptors = @[cg];
     }
     id<MTLCommandBuffer> build = [q commandBuffer];
     id<MTLAccelerationStructure> mesh = structure(d, build, p), top = mesh;
@@ -91,6 +138,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (refit) {   // move every vertex, then refit the built structure to the new positions
         for (int i = 0; i < n * 3; i++) v[i] += simd_make_float3(.07f, -.05f, .1f) + simd_make_float3(rnd(-.03f, .03f), rnd(-.03f, .03f), rnd(-.03f, .03f));
         g.vertexBuffer = [d newBufferWithBytes:v length:n * 3 * sizeof *v options:0];
+        for (int j = 0; j < (int)parts.count; j++) { parts[j].vertexBuffer = g.vertexBuffer;
+            parts[j].primitiveDataBuffer = [d newBufferWithLength:(first[j + 1] - first[j]) * stride[j] options:MTLResourceStorageModeShared]; }
+        if (primgeo) { dataAdd = 5; records(dataAdd); }
         memcpy(world, v, n * 3 * sizeof *v);
         id<MTLBuffer> rs = [d newBufferWithLength:MAX([d accelerationStructureSizesWithDescriptor:p].refitScratchBufferSize, 4096) options:MTLResourceStorageModePrivate];
         id<MTLAccelerationStructureCommandEncoder> re = [build accelerationStructureCommandEncoder];
@@ -106,14 +156,19 @@ int main(int argc, char **argv) { @autoreleasepool {
     NSError *err = nil;
 #ifdef PLAIN
     id<MTLLibrary> lib = [d newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil] options:nil error:&err];
-    NSString *fname = refit || compact ? @"many" : kind;
+    NSString *fname = primgeo ? @"primgeo" : refit || compact ? @"many" : kind;
 #else
     NSData *bytes = [NSData dataWithContentsOfFile:@(argv[1])];
     id<MTLLibrary> lib = [d newLibraryWithData:dispatch_data_create(bytes.bytes, bytes.length, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT) error:&err];
     NSString *fname = @"k";
 #endif
-    id<MTLComputePipelineState> ps = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:fname] error:&err];
-    if (!ps) { printf("%s: no trace pipeline: %s\n", argv[2], err.localizedDescription.UTF8String); _exit(1); }
+    id<MTLComputePipelineState> ps = nil; id<MTLRenderPipelineState> rp = nil;
+    if (render) {
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = [lib newFunctionWithName:@"vs"]; rd.fragmentFunction = [lib newFunctionWithName:fname]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        rp = [d newRenderPipelineStateWithDescriptor:rd error:&err];
+    } else ps = [d newComputePipelineStateWithFunction:[lib newFunctionWithName:fname] error:&err];
+    if (!ps && !rp) { printf("%s: no trace pipeline: %s\n", argv[2], err.localizedDescription.UTF8String); _exit(1); }
     id<MTLBuffer> rb = [d newBufferWithLength:RAYS * sizeof(Ray) options:MTLResourceStorageModeShared];
     id<MTLBuffer> hb = [d newBufferWithLength:RAYS * sizeof(Hit) options:MTLResourceStorageModeShared];
     memset(hb.contents, 0xAB, hb.length);
@@ -121,6 +176,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int i = 0; i < RAYS; i++) {
         rays[i].o = simd_make_float4(-1.2f + 2.4f * (i % SIDE + .5f) / SIDE, -1.2f + 2.4f * (i / SIDE + .5f) / SIDE, 0, 0);
         rays[i].d = simd_make_float4(rnd(-.2f, .2f), rnd(-.2f, .2f), 1, 0);
+        if (motion) rays[i].o.w = rnd(0, 1);
     }
     if (go) {
         [build commit]; [build waitUntilCompleted];
@@ -139,14 +195,26 @@ int main(int argc, char **argv) { @autoreleasepool {
             if (cc.status != MTLCommandBufferStatusCompleted) { printf("compact: copy FAILED %s\n", cc.error.localizedDescription.UTF8String); _exit(1); } }
         top = small;
     }
-    id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+    id<MTLCommandBuffer> c = [q commandBuffer];
+    if (render) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:SIDE height:SIDE mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModePrivate;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = [d newTextureWithDescriptor:td]; pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        id<MTLRenderCommandEncoder> re = [c renderCommandEncoderWithDescriptor:pass];
+        [re setRenderPipelineState:rp]; [re setFragmentAccelerationStructure:top atBufferIndex:0]; [re useResource:top usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [re setFragmentBuffer:rb offset:0 atIndex:1]; [re setFragmentBuffer:hb offset:0 atIndex:2];
+        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [re endEncoding];
+    } else {
+        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
     [e setComputePipelineState:ps]; [e setAccelerationStructure:top atBufferIndex:0]; [e useResource:top usage:MTLResourceUsageRead];
     if (inst) [e useResource:mesh usage:MTLResourceUsageRead];
     [e setBuffer:rb offset:0 atIndex:1]; [e setBuffer:hb offset:0 atIndex:2];
     if (box) [e setBuffer:sb offset:0 atIndex:3];
     [e dispatchThreads:MTLSizeMake(RAYS, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
     [e endEncoding];
-    if (!go) { printf("%s: encoded ok, simd %lu; nothing committed\n", argv[2], ps.threadExecutionWidth); _exit(0); }
+    }
+    if (!go) { printf("%s: encoded ok, simd %lu; nothing committed\n", argv[2], render ? 0ul : (unsigned long)ps.threadExecutionWidth); _exit(0); }
     [c commit]; [c waitUntilCompleted];
     if (c.status != MTLCommandBufferStatusCompleted) { printf("%s: trace FAILED %s\n", argv[2], c.error.localizedDescription.UTF8String); _exit(1); }
     Hit *h = hb.contents; int cpuHits = 0, gpuHits = 0, wrong = 0, skipped = 0;
@@ -160,16 +228,38 @@ int main(int argc, char **argv) { @autoreleasepool {
             double t = (-B - sqrt(D)) / A;
             if (t > 0 && t < best) { best = t; bp = k; bi = 0; }
         }
-        if (!box) for (int j = 0; j < copies; j++) for (int k = 0; k < n; k++) {
+        if (curve) for (int k = 0; k < SEGMENTS; k++) {   // capsule = open cylinder plus a sphere at each end
+            simd_double3 o = simd_double(rays[i].o.xyz), dir = simd_double(rays[i].d.xyz), p0 = simd_double(cp[2 * k]), p1 = simd_double(cp[2 * k + 1]);
+            simd_double3 axis = simd_normalize(p1 - p0); double len = simd_distance(p0, p1);
+            for (int part = 0; part < 3; part++) {
+                simd_double3 w = o - (part == 2 ? p1 : p0), dd = dir;
+                if (!part) { w -= axis * simd_dot(w, axis); dd -= axis * simd_dot(dir, axis); }
+                double A = simd_dot(dd, dd), B = simd_dot(w, dd), C = simd_dot(w, w) - (double)radius * radius, D = B * B - A * C;
+                if (fabs(D) < 2 * A * radius * 2e-5) grazing = YES;   // passes within 20 um of the surface (radius 0.03)
+                if (D < 0 || A < 1e-12) continue;
+                double t = (-B - sqrt(D)) / A, along = simd_dot(o + dir * t - p0, axis);
+                if (t > 0 && t < best && (part || (along >= 0 && along <= len))) { best = t; bp = k; bi = 0; }
+            }
+        }
+        if (motion) for (int k = 0; k < n; k++) {
+            simd_float3 at[3]; for (int j = 0; j < 3; j++) at[j] = simd_mix(v[k * 3 + j], v1[k * 3 + j], (simd_float3)rays[i].o.w);
+            double t, m; if (!cross_tri(&rays[i], at, &t, &m)) continue;
+            if (fabs(m) < 1e-4) grazing = YES;
+            if (m >= 0 && t < best) { best = t; bp = k; bi = 0; }
+        }
+        if (!box && !curve && !motion) for (int j = 0; j < copies; j++) for (int k = 0; k < n; k++) {
             double t, m; if (!cross_tri(&rays[i], &world[(j * n + k) * 3], &t, &m)) continue;
             if (fabs(m) < 1e-4) grazing = YES;
             if (m >= 0 && t < best) { best = t; bp = k; bi = j; }
         }
         cpuHits += bp >= 0; gpuHits += h[i].t >= 0;
         if (grazing) { skipped++; continue; }
+        int wantPrim = bp, wantInst = bi;
+        if (primgeo && bp >= 0) { wantInst = bp >= first[2] ? 2 : bp >= first[1]; wantPrim = bp - first[wantInst]; }   // the kernel reports the geometry in inst
         BOOL ok = bp < 0 ? h[i].t == -1 && h[i].prim == -1
-                         : fabs(h[i].t - best) < 1e-3 && h[i].prim == bp && h[i].inst == bi;
-        if (!ok && wrong++ < 5) printf("  ray %d: cpu t=%g prim=%d inst=%d, gpu t=%g prim=%d inst=%d\n", i, bp < 0 ? -1 : best, bp, bi, h[i].t, h[i].prim, h[i].inst);
+                         : fabs(h[i].t - best) < 1e-3 && h[i].prim == wantPrim && h[i].inst == wantInst;
+        if (primdata && bp >= 0) ok = ok && h[i].pad == bp * 7 + dataAdd;
+        if (!ok && wrong++ < 5) printf("  ray %d: cpu t=%g prim=%d inst=%d, gpu t=%g prim=%d inst=%d data=%d\n", i, bp < 0 ? -1 : best, wantPrim, wantInst, h[i].t, h[i].prim, h[i].inst, h[i].pad);
     }
     printf("%s: rays %d, cpu hits %d, gpu hits %d, wrong %d, skipped (edge) %d\n", argv[2], RAYS, cpuHits, gpuHits, wrong, skipped);
     _exit(wrong != 0);

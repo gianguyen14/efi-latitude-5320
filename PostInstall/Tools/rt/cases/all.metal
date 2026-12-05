@@ -42,3 +42,47 @@ kernel void box(primitive_acceleration_structure a [[buffer(0)]], const device R
     bool none = q.get_committed_intersection_type() == intersection_type::none;
     out[i] = Hit{none ? -1.0f : q.get_committed_distance(), none ? -1 : int(q.get_committed_primitive_id()), none ? -1 : 0, 0};
 }
+// ray tracing from a fragment shader: one pixel of a 128x128 target per ray
+vertex float4 vs(uint v [[vertex_id]]) { return float4(v == 1 ? 3.0 : -1.0, v == 2 ? 3.0 : -1.0, 0, 1); }
+fragment float4 render(float4 at [[position]], primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]]) {
+    uint i = uint(at.y) * 128 + uint(at.x);
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data> x;
+    auto h = x.intersect(r, a);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : 0, 0};
+    return float4(0);
+}
+// primitive motion: two vertex keyframes, each ray carries its own time in o.w
+kernel void motion(acceleration_structure<primitive_motion> a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data, primitive_motion> x;
+    auto h = x.intersect(r, a, rays[i].o.w);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : 0, 0};
+}
+// round linear curve segments with sphere end caps (capsules)
+kernel void curve(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<curve_data> x;
+    x.assume_geometry_type(geometry_type::curve);
+    auto h = x.intersect(r, a);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : 0, 0};
+}
+// per-primitive data: the hit returns a pointer to the triangle's own record
+kernel void primdata(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data> x;
+    auto h = x.intersect(r, a);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : 0, none ? 0 : *(const device int *)h.primitive_data};
+}
+// per-primitive data over several geometries; the geometry index goes into inst
+kernel void primgeo(primitive_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);
+    intersector<triangle_data> x;
+    auto h = x.intersect(r, a);
+    bool none = h.type == intersection_type::none;
+    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.geometry_id), none ? 0 : *(const device int *)h.primitive_data};
+}

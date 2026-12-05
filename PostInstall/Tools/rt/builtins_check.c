@@ -1,3 +1,4 @@
+#include <unistd.h>
 // builtins.ll compiled for the CPU and checked against builtins_ref.h. Nothing touches the GPU. Run: sh builtins.sh
 #include <stdio.h>
 #include "builtins_ref.h"
@@ -38,6 +39,7 @@ static void want(int ok, const char *what, uint64_t in) { checks++; if (!ok && b
         uint64_t q = p_##k##x4(v); for (int j = 0; j < 4; j++) want(((q >> (16 * j)) & 65535) == ref_##k(v[j], 16), #k "x4 pack", i); } \
 } while (0)
 int main(void) {
+    alarm(120);                                                     // a loop that does not end is a failure too
     CHECKNORM(unorm); CHECKNORM(snorm);
     for (uint32_t c = 0; c < 2048; c++) { uint32_t v = c | (2047 - c) << 11 | (c & 1023) << 22; f3 a = u_rg11(v); h3 h = u_rg11h(v);
         float r[3] = {ref_from_small(c, 6), ref_from_small(2047 - c, 6), ref_from_small(c & 1023, 5)};
@@ -47,6 +49,28 @@ int main(void) {
         want(p_e5(v) == ref_rgb9e5(v.x, v.y, v.z), "rgb9e5 pack", i); want(p_e5h(h) == ref_rgb9e5(h.x, h.y, h.z), "rgb9e5 half pack", i);
         uint32_t code = i * 2654435761u; f3 u = u_e5(code); h3 uh = u_e5h(code); float r[3]; ref_from_rgb9e5(code, r);
         for (int j = 0; j < 3; j++) { want(u[j] == r[j], "rgb9e5 unpack", code); want(HALFOK(uh[j], r[j]), "rgb9e5 half unpack", code); } }
+    extern float atomics(float *, float, int, float *) __asm__("_w.atomics");
+    float cell = 10, expected = 0;
+    want(atomics(&cell, 2.5f, 0, &expected) == 10 && cell == 12.5f, "atomic add", 0);
+    want(atomics(&cell, 0.5f, 1, &expected) == 12.5f && cell == 12, "atomic sub", 0);
+    want(atomics(&cell, 0, 2, &expected) == 12, "atomic load", 0);
+    atomics(&cell, 3, 3, &expected); want(cell == 3, "atomic store", 0);
+    want(atomics(&cell, 4, 4, &expected) == 3 && cell == 4, "atomic exchange", 0);
+    // compare-exchange returns the value found; the caller (metal_atomic) calls it a success when that is what it expected
+    want(atomics(&cell, 5, 5, &expected) == 4 && expected == 4 && cell == 4, "atomic compare, other value", 0);
+    want(atomics(&cell, 5, 5, &expected) == 4 && cell == 5, "atomic compare, same value", 0);
+    // the loop a kernel writes around it, and the one inside add and sub, from zero and from other values: they must end
+    cell = 0;
+    for (int i = 0; i < 1000; i++) {
+        float e = atomics(&cell, 0, 2, &expected), before; int tries = 0;
+        if (i & 1) e = -1;                                          // a stale value: one failure first
+        do before = e; while (atomics(&cell, before + 0.25f, 5, &e) != before && ++tries < 4);
+        want(tries == (i & 1), "atomic compare loop", i);
+    }
+    want(cell == 250, "atomic compare loop sum", 0);
+    cell = 0;
+    for (int i = 0; i < 1000; i++) atomics(&cell, 0.5f, 0, &expected);
+    want(cell == 500, "atomic add from zero", 0);
     printf("builtins: %ld checks, wrong %ld\n", checks, bad);
     return bad != 0;
 }

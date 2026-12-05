@@ -285,8 +285,15 @@ static void install(Class c) {
     replace(c, @selector(supportsRaytracing), ^BOOL(id self) { return YES; });
     replace(c, @selector(supportsRaytracingFromRender), ^BOOL(id self) { return YES; });
     // reported as missing by the Tiger Lake driver, but both compile and compute correctly (metal3/flags.sh)
-    for (NSString *name in @[@"supportsInt64", @"supportsPullModelInterpolation"])
+    for (NSString *name in @[@"supportsInt64", @"supportsPullModelInterpolation", @"supportsAtomicFloat",
+                             @"supportsRenderDynamicLibraries"])      // metal3/features.sh
         replace(c, NSSelectorFromString(name), ^BOOL(id self) { return YES; });
+    // The Metal 3 family only on request (WEXRT_METAL3=1): parts of it are emulated with limits, parts are missing
+    // (sparse textures, function tables in argument buffers), and a program asking for the family expects all of it.
+    if (getenv("WEXRT_METAL3")) {
+        SEL family = @selector(supportsFamily:);
+        __block IMP ofamily = replace(c, family, ^BOOL(id self, NSInteger f) { return f == 5001 || ((BOOL (*)(id, SEL, NSInteger))ofamily)(self, family, f); });
+    }
     SEL data = @selector(newLibraryWithData:error:);
     origData = method_getImplementation(class_getInstanceMethod(c, data));
     replace(c, data, ^id(id self, dispatch_data_t in, NSError **e) {

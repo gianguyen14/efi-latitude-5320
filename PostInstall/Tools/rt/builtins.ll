@@ -565,3 +565,80 @@ define <3 x half> @air.unpack.unorm.rg11b10f.v3f16(i32 %v) alwaysinline {
   %h = fptrunc <3 x float> %f to <3 x half>
   ret <3 x half> %h
 }
+
+; 32-bit float atomics: this GPU has none, so they are made of the integer ones (the same bits, compared as integers)
+declare i32 @air.atomic.global.load.i32(i32 addrspace(1)*, i32, i32, i1)
+declare void @air.atomic.global.store.i32(i32 addrspace(1)*, i32, i32, i32, i1)
+declare i32 @air.atomic.global.xchg.i32(i32 addrspace(1)*, i32, i32, i32, i1)
+declare i32 @air.atomic.global.cmpxchg.weak.i32(i32 addrspace(1)*, i32*, i32, i32, i32, i32, i1)
+
+define float @air.atomic.global.load.f32(float addrspace(1)* %p, i32 %order, i32 %scope, i1 %vol) alwaysinline {
+  %q = bitcast float addrspace(1)* %p to i32 addrspace(1)*
+  %r = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* %q, i32 %order, i32 %scope, i1 %vol)
+  %f = bitcast i32 %r to float
+  ret float %f
+}
+
+define void @air.atomic.global.store.f32(float addrspace(1)* %p, float %v, i32 %order, i32 %scope, i1 %vol) alwaysinline {
+  %q = bitcast float addrspace(1)* %p to i32 addrspace(1)*
+  %i = bitcast float %v to i32
+  call void @air.atomic.global.store.i32(i32 addrspace(1)* %q, i32 %i, i32 %order, i32 %scope, i1 %vol)
+  ret void
+}
+
+define float @air.atomic.global.xchg.f32(float addrspace(1)* %p, float %v, i32 %order, i32 %scope, i1 %vol) alwaysinline {
+  %q = bitcast float addrspace(1)* %p to i32 addrspace(1)*
+  %i = bitcast float %v to i32
+  %r = call i32 @air.atomic.global.xchg.i32(i32 addrspace(1)* %q, i32 %i, i32 %order, i32 %scope, i1 %vol)
+  %f = bitcast i32 %r to float
+  ret float %f
+}
+
+; Like the integer one in runtime.igc64.bc, this returns the value found, not whether it swapped: the caller (metal_atomic)
+; compares it with what it expected. When they differ, the value found is also put in *expected.
+define float @air.atomic.global.cmpxchg.weak.f32(float addrspace(1)* %p, float* %expected, float %v, i32 %success, i32 %failure, i32 %scope, i1 %vol) alwaysinline {
+  %q = bitcast float addrspace(1)* %p to i32 addrspace(1)*
+  %e = bitcast float* %expected to i32*
+  %i = bitcast float %v to i32
+  %r = call i32 @air.atomic.global.cmpxchg.weak.i32(i32 addrspace(1)* %q, i32* %e, i32 %i, i32 %success, i32 %failure, i32 %scope, i1 %vol)
+  %f = bitcast i32 %r to float
+  ret float %f
+}
+
+define float @air.atomic.global.add.f32(float addrspace(1)* %p, float %v, i32 %order, i32 %scope, i1 %vol) alwaysinline {
+entry:
+  %q = bitcast float addrspace(1)* %p to i32 addrspace(1)*
+  %e = alloca i32, align 4
+  %first = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* %q, i32 0, i32 %scope, i1 %vol)
+  store i32 %first, i32* %e, align 4
+  br label %again
+again:
+  %seen = load i32, i32* %e, align 4
+  %old = bitcast i32 %seen to float
+  %new = fadd float %old, %v
+  %i = bitcast float %new to i32
+  %r = call i32 @air.atomic.global.cmpxchg.weak.i32(i32 addrspace(1)* %q, i32* %e, i32 %i, i32 %order, i32 0, i32 %scope, i1 %vol)
+  %done = icmp eq i32 %r, %seen
+  br i1 %done, label %out, label %again
+out:
+  ret float %old
+}
+
+define float @air.atomic.global.sub.f32(float addrspace(1)* %p, float %v, i32 %order, i32 %scope, i1 %vol) alwaysinline {
+entry:
+  %q = bitcast float addrspace(1)* %p to i32 addrspace(1)*
+  %e = alloca i32, align 4
+  %first = call i32 @air.atomic.global.load.i32(i32 addrspace(1)* %q, i32 0, i32 %scope, i1 %vol)
+  store i32 %first, i32* %e, align 4
+  br label %again
+again:
+  %seen = load i32, i32* %e, align 4
+  %old = bitcast i32 %seen to float
+  %new = fsub float %old, %v
+  %i = bitcast float %new to i32
+  %r = call i32 @air.atomic.global.cmpxchg.weak.i32(i32 addrspace(1)* %q, i32* %e, i32 %i, i32 %order, i32 0, i32 %scope, i1 %vol)
+  %done = icmp eq i32 %r, %seen
+  br i1 %done, label %out, label %again
+out:
+  ret float %old
+}

@@ -10,7 +10,9 @@ static BOOL needsLink(NSData *in) {
         "air.pack.snorm2x8", "air.pack.snorm1x16", "air.pack.snorm4x16", "air.unpack.unorm1x8",
         "air.unpack.unorm2x8", "air.unpack.unorm1x16", "air.unpack.unorm4x16", "air.unpack.snorm1x8",
         "air.unpack.snorm2x8", "air.unpack.snorm1x16", "air.unpack.snorm4x16", "air.pack.unorm.rgb9e5",
-        "air.pack.unorm.rg11b10f", "air.unpack.unorm.rgb9e5", "air.unpack.unorm.rg11b10f"};
+        "air.pack.unorm.rg11b10f", "air.unpack.unorm.rgb9e5", "air.unpack.unorm.rg11b10f", "air.atomic.global.add.f32",
+        "air.atomic.global.sub.f32", "air.atomic.global.load.f32", "air.atomic.global.store.f32", "air.atomic.global.xchg.f32",
+        "air.atomic.global.cmpxchg.weak.f32"};
     for (size_t i = 0; i < sizeof marks / sizeof *marks; i++) if (memmem(in.bytes, in.length, marks[i], strlen(marks[i]))) return YES;
     return NO;
 }

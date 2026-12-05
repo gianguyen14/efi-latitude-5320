@@ -255,11 +255,6 @@ static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib, NSError **error) {
     }
     return out ?: lib;
 }
-static BOOL mayNeedLinking(NSString *source) {   // ray tracing, visible tables, or a pixel type the runtime has no conversion for
-    for (NSString *w in @[@"raytracing", @"visible_function_table", @"r8unorm", @"r8snorm", @"r16unorm", @"r16snorm", @"rg8unorm", @"rg8snorm",
-                          @"rgba16unorm", @"rgba16snorm", @"rg11b10f", @"rgb9e5"]) if ([source containsString:w]) return YES;
-    return NO;
-}
 #ifdef WEXDRIVER
 void wexMeshInstall(Class c);                              // meshdraw.m
 #endif
@@ -281,12 +276,12 @@ static void install(Class c) {
     SEL src = @selector(newLibraryWithSource:options:error:);
     __block IMP osrc = replace(c, src, ^id(id self, NSString *s, MTLCompileOptions *o, NSError **e) {
         id lib = ((id (*)(id, SEL, id, id, NSError **))osrc)(self, src, s, o, e);
-        return lib && (mayNeedLinking(s) || o.libraries.count) ? relinked(self, lib, e) : lib;
+        return lib ? relinked(self, lib, e) : nil;
     });
     SEL later = @selector(newLibraryWithSource:options:completionHandler:);
     __block IMP olater = replace(c, later, ^void(id self, NSString *s, MTLCompileOptions *o, MTLNewLibraryCompletionHandler h) {
         ((void (*)(id, SEL, id, id, MTLNewLibraryCompletionHandler))olater)(self, later, s, o, ^(id<MTLLibrary> lib, NSError *e) {
-            NSError *bad = nil; id out = lib && (mayNeedLinking(s) || o.libraries.count) ? relinked(self, lib, &bad) : lib;
+            NSError *bad = nil; id out = lib ? relinked(self, lib, &bad) : nil;
             h(out, bad ?: e);
         });
     });

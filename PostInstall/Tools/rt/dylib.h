@@ -34,19 +34,30 @@ static NSData *dylibNamed(NSString *name) {
     NSData *d = path ? [NSData dataWithContentsOfFile:path] : nil;
     return d.length > 4 && !memcmp(d.bytes, "MTLB", 4) ? d : nil;
 }
-// lib itself when it takes nothing from a dynamic library; nil, never lib, when linking that in fails
+static id<MTLLibrary> refused(NSError **error, NSString *why) {
+    fprintf(stderr, "rtshim: %s\n", why.UTF8String);
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: why}];
+    return nil;
+}
+// This GPU never writes an address into constant data: a program with such a table would read zeros and not know.
+// WEXRT_ALLOW_ADDRESS_TABLES=1 lets it run anyway (for a program that never reads its table).
+static id<MTLLibrary> checked(id<MTLLibrary> lib, NSError **error) {
+    NSString *table = getenv("WEXRT_ALLOW_ADDRESS_TABLES") ? nil : wexAddressTable(contentsOf(lib));
+    return table ? refused(error, [NSString stringWithFormat:@"constant data holding addresses (%@) is not supported on this GPU", table]) : lib;
+}
+// The library with what needs preparing prepared: calls into dynamic libraries linked in, program-scope bindings turned
+// into arguments. lib itself when there is nothing to do; nil, never lib, when it cannot be done.
 static id<MTLLibrary> withDylibs(id device, id<MTLLibrary> lib, NSError **error) {
     NSData *in = contentsOf(lib);
-    static const char mark[] = "air.dyld_";
-    if (!in || lib.type == MTLLibraryTypeDynamic || !memmem(in.bytes, in.length, mark, sizeof mark - 1)) return lib;
+    if (!in || lib.type == MTLLibraryTypeDynamic) return lib;
+    if (!memmem(in.bytes, in.length, "air.dyld_", 9) && !memmem(in.bytes, in.length, "air.global_binding", 18)) return checked(lib, error);
     NSMutableString *log = [NSMutableString new]; NSUInteger changed = 0;
     NSData *out = wexStatic(in, ^NSData *(NSString *n) { return dylibNamed(n); }, log, &changed);
     id<MTLLibrary> made = out ? fromBytes(device, out, error) : nil;
-    if (getenv("RTVERBOSE") && made) fprintf(stderr, "rtshim: %lu function(s) linked with their dynamic libraries\n", (unsigned long)changed);
-    if (made) return made;
-    fprintf(stderr, "rtshim: dynamic libraries could not be linked in:\n%s\n", log.UTF8String);
-    if (!out && error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: [@"dynamic libraries could not be linked in: " stringByAppendingString:log]}];
-    return nil;
+    if (getenv("RTVERBOSE") && made) fprintf(stderr, "rtshim: %lu function(s) prepared (dynamic libraries, global bindings)\n", (unsigned long)changed);
+    if (made) return checked(made, error);
+    if (out) { fprintf(stderr, "rtshim: the prepared library did not load\n"); return nil; }
+    return refused(error, [@"dynamic libraries or global bindings could not be prepared: " stringByAppendingString:log]);
 }
 static void dynamicLibraries(Class device) {
     SEL make = @selector(newDynamicLibrary:error:);

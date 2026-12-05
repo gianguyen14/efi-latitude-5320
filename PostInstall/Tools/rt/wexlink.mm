@@ -27,6 +27,10 @@ typedef void *V;
     X(SetValueName2, void, (V, const char *, size_t)) X(IsDeclaration, int, (V)) X(SetLinkage, void, (V, int)) \
     X(VerifyModule, int, (V, int, char **)) X(CreatePassBuilderOptions, V, (void)) X(DisposePassBuilderOptions, void, (V)) \
     X(RunPasses, V, (V, const char *, V, V)) X(GetErrorMessage, char *, (V)) \
+    X(GetFirstGlobal, V, (V)) X(GetNextGlobal, V, (V)) X(GetInitializer, V, (V)) X(IsAGlobalValue, V, (V)) \
+    X(GetNumOperands, int, (V)) X(GetOperand, V, (V, unsigned)) X(GetFirstUse, V, (V)) \
+    X(GetEnumAttributeKindForName, unsigned, (const char *, size_t)) X(CreateEnumAttribute, V, (V, unsigned, uint64_t)) \
+    X(AddAttributeAtIndex, void, (V, unsigned, V)) X(RemoveEnumAttributeAtIndex, void, (V, unsigned, unsigned)) \
     X(WriteBitcodeToMemoryBuffer, V, (V)) X(GetBufferStart, const char *, (V)) X(GetBufferSize, size_t, (V))
 static struct {
 #define FIELD(n, r, a) r (*n) a;
@@ -705,49 +709,140 @@ static NSString *withoutDyld(NSString *text, NSMutableOrderedSet *names, NSMutab
     });
 }
 static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut, NSData *replacement = nil,
-                           NSMutableDictionary *collect = nil, NSData *(^dylib)(NSString *) = nil);
+                           NSData *(^dylib)(NSString *) = nil);
+static NSData *moduleOf(NSData *library);
 static bool defines(V module, NSString *name) {
     for (const Func &f : functions(module)) if ([f.name isEqualToString:name]) return !f.declaration;
     return search(irOf(module), [NSString stringWithFormat:@"^@%@ = (?!external)", esc(name)], M) != nil;
+}
+// Bindings of globals that were dropped as unused go with them; a global the loader should fill without a binding
+// saying how would be read as garbage on the GPU.
+static NSString *usedBindings(NSString *text, NSString *name) {
+    NSMutableSet *gone = [NSMutableSet new];
+    for (NSString *n in findall(text, @"^(!\\d+) = !\\{!\"air\\.global_binding\", null,", M)) [gone addObject:n];
+    if (gone.count) {
+        text = drop(text, @"^!\\d+ = !\\{!\"air\\.global_binding\", null,.*\\n", M);
+        text = sub(text, @"^!air\\.global_bindings = !\\{(.*)\\}\\n", M, ^NSString *(NSArray<NSString *> *g) {
+            NSMutableArray *kept = [NSMutableArray new];
+            for (NSString *x in findall(g[1], @"!\\d+")) if (![gone containsObject:x]) [kept addObject:x];
+            return kept.count ? [NSString stringWithFormat:@"!air.global_bindings = !{%@}\n", join(kept, @", ")] : @"";
+        });
+    }
+    for (NSString *g in findall(text, @"^@([\\w.$]+) = .*\\bexternally_initialized\\b", M))
+        require(search(text, [NSString stringWithFormat:@"!\"air\\.(?:global_binding|function_constant)\"[^\\n]*@%@(?![\\w.$])", esc(g)], M),
+                [NSString stringWithFormat:@"%@: nothing says how to fill the global %@", name, g]);
+    return text;
+}
+// ---- program-scope bindings. Nothing on this GPU fills a global declared with [[buffer(n)]] and the like (the compiler
+// drops what is computed from it), so it becomes one more argument of the entry function, bound at the same index.
+static NSString *const STAGES = @"^!air\\.(?:kernel|vertex|fragment) = !\\{(.*)\\}$";
+static NSArray<NSString *> *entryNodes(NSString *text) {
+    NSMutableArray *out = [NSMutableArray new];
+    for (NSString *list in findall(text, STAGES, M)) [out addObjectsFromArray:findall(list, @"!\\d+")];
+    return out;
+}
+static NSString *body(NSString *text, NSString *node) {
+    return need(text, [NSString stringWithFormat:@"^%@ = (?:distinct )?!\\{(.*)\\}$", node], M, [@"no metadata " stringByAppendingString:node])[1];
+}
+static NSUInteger closing(NSString *s, NSUInteger open) {          // the parenthesis matching the one at 'open'
+    NSInteger depth = 0;
+    for (NSUInteger i = open; i < s.length; i++) { unichar c = [s characterAtIndex:i]; depth += c == '('; depth -= c == ')'; if (!depth) return i; }
+    fail(@"unbalanced parentheses");
+}
+static NSString *asArguments(NSString *text, NSString *name) {
+    NSArray *list = search(text, @"^!air\\.global_bindings = !\\{(.*)\\}$", M);
+    if (!list) return text;
+    NSArray *entries = entryNodes(text);
+    require(entries.count == 1, [name stringByAppendingString:@": global bindings need exactly one entry function"]);
+    NSMutableArray *ops = [splitArgs(body(text, entries[0])) mutableCopy];
+    require(ops.count >= 3, [name stringByAppendingString:@": unreadable entry metadata"]);
+    NSArray *head = need(ops[0], @"^(.*\\)\\*) @([\\w.$]+)$", 0, @"unreadable entry function");
+    NSString *type = head[1], *entry = head[2];
+    NSRange at = [text rangeOfString:need(text, [NSString stringWithFormat:@"^define [^\\n]*?@%@\\(", esc(entry)], M, @"entry function not defined")[0] options:NSLiteralSearch];
+    NSUInteger open = NSMaxRange(at) - 1, shut = closing(text, open);
+    NSUInteger count = splitArgs([text substringWithRange:NSMakeRange(open + 1, shut - open - 1)]).count;
+    NSMutableArray *inputs = [splitArgs(body(text, ops[2])) mutableCopy], *params = [NSMutableArray new], *types = [NSMutableArray new];
+    NSMutableString *metadata = [NSMutableString new];
+    NSUInteger next = 0;
+    for (NSString *n in findall(text, @"^!(\\d+) =", M)) next = MAX(next, (NSUInteger)n.integerValue + 1);
+    NSUInteger i = 0;
+    for (NSString *node in findall(list[1], @"!\\d+")) {
+        NSArray *parts = splitArgs(body(text, node));
+        require(parts.count == 3 && has(parts[0], @"air.global_binding"), [name stringByAppendingString:@": unreadable global binding"]);
+        NSString *global = need(parts[1], @"@([\\w.$]+)$", 0, @"unreadable bound global")[1];
+        NSString *t = need(text, [NSString stringWithFormat:@"^@%@ = [^\\n]*?\\bconstant (.*\\*) undef(?:, align \\d+)?$", esc(global)], M, [@"unsupported bound global " stringByAppendingString:global])[1];
+        NSString *arg = [NSString stringWithFormat:@"%%wexg%lu", i];
+        NSString *load = [NSString stringWithFormat:@"^(\\s+)(%%[\\w.]+) = load %@, %@ addrspace\\(2\\)\\* @%@(?![\\w.$])[^\\n]*$", esc(t), esc(t), esc(global)];
+        text = sub(text, load, M, ^NSString *(NSArray<NSString *> *g) { return [NSString stringWithFormat:@"%@%@ = bitcast %@ %@ to %@", g[1], g[2], t, arg, t]; });
+        NSArray *left = search(text, [NSString stringWithFormat:@"^[ \\t][^\\n]*@%@(?![\\w.$])[^\\n]*", esc(global)], M);
+        require(!left, [NSString stringWithFormat:@"%@: bound global %@ is used in a way that cannot become an argument: %@", name, global, trim(left[0])]);
+        text = drop(text, [NSString stringWithFormat:@"^@%@ = .*\\n", esc(global)], M);
+        NSMutableArray *a = [splitArgs(body(text, parts[2])) mutableCopy];
+        require(a.count > 1, @"unreadable binding description");
+        a[0] = [NSString stringWithFormat:@"i32 %lu", count + i];
+        [metadata appendFormat:@"!%lu = !{%@}\n", next, join(a, @", ")];
+        [inputs addObject:[NSString stringWithFormat:@"!%lu", next++]];
+        [params addObject:[NSString stringWithFormat:@"%@ %@", t, arg]]; [types addObject:t];
+        text = drop(text, [NSString stringWithFormat:@"^%@ = .*\\n", node], M);
+        i++;
+    }
+    text = drop(text, @"^!air\\.global_bindings = .*\\n", M);
+    // the define line again: lines before it were removed
+    NSString *line = need(text, [NSString stringWithFormat:@"^define [^\\n]*?@%@\\(", esc(entry)], M, @"entry function not defined")[0];
+    at = [text rangeOfString:line options:NSLiteralSearch]; open = NSMaxRange(at) - 1; shut = closing(text, open);
+    text = [text stringByReplacingCharactersInRange:NSMakeRange(shut, 0) withString:[(count ? @", " : @"") stringByAppendingString:join(params, @", ")]];
+    NSUInteger last = type.length - 2; NSInteger depth = 0; NSUInteger from = last;
+    for (;; from--) { unichar c = [type characterAtIndex:from]; depth += c == ')'; depth -= c == '('; if (!depth || !from) break; }
+    NSString *had = trim([type substringWithRange:NSMakeRange(from + 1, last - from - 1)]);
+    type = [type stringByReplacingCharactersInRange:NSMakeRange(last, 0) withString:[(had.length ? @", " : @"") stringByAppendingString:join(types, @", ")]];
+    [metadata appendFormat:@"!%lu = !{%@}\n", next, join(inputs, @", ")];
+    ops[0] = [NSString stringWithFormat:@"%@ @%@", type, entry]; ops[2] = [NSString stringWithFormat:@"!%lu", next];
+    text = drop(text, [NSString stringWithFormat:@"^%@ = .*\\n", entries[0]], M);
+    text = [text stringByAppendingFormat:@"\n%@ = !{%@}\n%@", entries[0], join(ops, @", "), metadata];
+    return text;
+}
+// every function but the entry is inlined, so that all uses of a binding end up where its argument is
+static void inlineAll(V ctx, V module, NSString *name) {
+    NSString *text = irOf(module);
+    NSMutableSet *entries = [NSMutableSet new];
+    for (NSString *node in entryNodes(text)) [entries addObject:need(splitArgs(body(text, node))[0], @"@([\\w.$]+)$", 0, @"unreadable entry function")[1]];
+    unsigned never = L.GetEnumAttributeKindForName("noinline", 8), always = L.GetEnumAttributeKindForName("alwaysinline", 12);
+    for (const Func &f : functions(module)) if (!f.declaration && ![entries containsObject:f.name]) {
+        L.RemoveEnumAttributeAtIndex(f.f, ~0u, never); L.AddAttributeAtIndex(f.f, ~0u, L.CreateEnumAttribute(ctx, always, 0));
+        L.SetLinkage(f.f, 8);
+    }
 }
 // the function's bitcode with what it takes from dynamic libraries linked in, or nil when it takes nothing
 static NSData *statically(Job &job, NSData *old, NSString *name, NSData *(^dylib)(NSString *)) {
     V ctx = job.context(), user = parseBitcode(ctx, old);
     NSString *text = irOf(user);
-    if (!has(text, @"@air.dyld_")) return nil;
+    bool calls = has(text, @"@air.dyld_"), bound = has(text, @"!air.global_bindings");
+    if (!calls && !bound) return nil;
     NSMutableSet *original = [NSMutableSet new];
     for (const Func &f : functions(user)) if (!f.declaration) [original addObject:f.name];
     NSMutableOrderedSet *names = [NSMutableOrderedSet new], *symbols = [NSMutableOrderedSet new];
     user = parseIR(ctx, withoutDyld(text, names, symbols), @"dynamic library tables");
-    NSMutableDictionary<NSString *, NSData *> *exports = [NSMutableDictionary new];
-    NSUInteger loaded = 0;
-    for (;;) {
-        for (; loaded < names.count; loaded++) {
-            NSData *data = dylib(names[loaded]);
-            require(data, [@"dynamic library not available: " stringByAppendingString:names[loaded]]);
-            NSMutableDictionary *its = [NSMutableDictionary new];
-            linkLibrary(job, data, NULL, NULL, NULL, nil, its);
-            for (NSString *k in its) if (!exports[k]) exports[k] = its[k];
-        }
-        NSString *next = nil;
-        for (const Func &f : functions(user)) if (f.declaration && [symbols containsObject:f.name] && exports[f.name]) { next = f.name; break; }
-        if (!next) break;
-        NSString *d = withoutDyld(irOf(parseBitcode(ctx, exports[next])), names, symbols);
-        d = drop(d, @"^!(?:air\\.(?!function_constants)[\\w.]+|llvm\\.ident) = .*\\n", M);
-        linkInto(job, user, parseIR(ctx, d, next), next);
-        require(defines(user, next), [@"the dynamic library does not define " stringByAppendingString:next]);
+    // a dynamic library is one module holding its functions, variables and global bindings; take all of it, once
+    for (NSUInteger i = 0; i < names.count; i++) {
+        NSData *data = dylib(names[i]);
+        require(data, [@"dynamic library not available: " stringByAppendingString:names[i]]);
+        NSString *d = withoutDyld(irOf(parseBitcode(ctx, moduleOf(data))), names, symbols);
+        d = drop(d, @"^!(?:air\\.(?!function_constants|global_bindings)[\\w.]+|llvm\\.ident) = .*\\n", M);
+        linkInto(job, user, parseIR(ctx, d, names[i]), names[i]);
     }
     // a call left without a body compiles and creates a pipeline, and then jumps nowhere on the GPU
     for (NSString *s in symbols) require(defines(user, s), [NSString stringWithFormat:@"%@: unresolved dynamic library symbol %@", name, s]);
     for (const Func &f : functions(user)) require(!f.declaration || [f.name hasPrefix:@"air."] || [f.name hasPrefix:@"llvm."] || [f.name hasPrefix:@"__air_"], [NSString stringWithFormat:@"%@: unresolved function %@", name, f.name]);
     for (const Func &f : functions(user)) if (!f.declaration && ![original containsObject:f.name]) L.SetLinkage(f.f, 8);
+    if (has(irOf(user), @"!air.global_bindings")) inlineAll(ctx, user, name);
     V options = L.CreatePassBuilderOptions();
-    V error = L.RunPasses(user, "always-inline", nullptr, options); L.DisposePassBuilderOptions(options);
+    V error = L.RunPasses(user, "always-inline,globaldce", nullptr, options); L.DisposePassBuilderOptions(options);
     if (error) fail([NSString stringWithFormat:@"inline: %s", L.GetErrorMessage(error)]);
+    user = parseIR(ctx, asArguments(usedBindings(irOf(user), name), name), @"global bindings");
     char *message = nullptr;
     if (L.VerifyModule(user, 2, &message)) fail([NSString stringWithFormat:@"%@: linked module does not verify: %s", name, message]);
     if (message) L.DisposeMessage(message);
-    [job.log appendFormat:@"%@ linked statically with ['%@']\n", name, join(symbols.array, @"', '")];
+    [job.log appendFormat:@"%@ prepared, linked symbols ['%@']\n", name, join(symbols.array, @"', '")];
     return written(user, old);
 }
 
@@ -758,8 +853,47 @@ static uint32_t u32(NSData *b, size_t at) { require(at + 4 <= b.length, @"metall
 static void put64(NSMutableData *b, size_t at, uint64_t v) { require(at + 8 <= b.length, @"metallib out of range"); memcpy((char *)b.mutableBytes + at, &v, 8); }
 static NSData *slice(NSData *b, size_t at, size_t length) { require(at <= b.length && length <= b.length - at, @"metallib out of range"); return [b subdataWithRange:NSMakeRange(at, length)]; }
 
+// ---- constant data holding addresses. Nothing writes those addresses (no relocation on this GPU): they read as zero.
+static bool holdsAddress(V c, int depth) {
+    if (L.IsAGlobalValue(c)) return true;
+    int n = depth < 16 ? L.GetNumOperands(c) : 0;
+    for (int i = 0; i < n; i++) if (holdsAddress(L.GetOperand(c, i), depth + 1)) return true;
+    return false;
+}
+NSString *wexAddressTable(NSData *library) {
+    @try {
+        try {
+            if (library.length < 88 || memcmp(library.bytes, "MTLB", 4)) return nil;
+            loadLLVM();
+            NSData *code = slice(library, u64(library, 0x48), u64(library, 0x50));
+            const char *p = (const char *)code.bytes, *end = p + code.length;
+            while ((p = (const char *)memmem(p, end - p, "\xde\xc0\x17\x0b", 4))) {
+                uint32_t h[4]; if (p + 16 > end) break; memcpy(h, p, 16);
+                if ((size_t)(end - p) < (size_t)h[2] + h[3] || !h[3]) break;
+                Job job; job.log = [NSMutableString new];
+                V m = parseBitcode(job.context(), [NSData dataWithBytesNoCopy:(void *)p length:h[2] + h[3] freeWhenDone:NO]);
+                for (V g = L.GetFirstGlobal(m); g; g = L.GetNextGlobal(g)) {
+                    size_t n = 0; const char *s = L.GetValueName2(g, &n);
+                    if (!strncmp(s, "llvm.", 5) || !strncmp(s, "air.", 4) || L.IsDeclaration(g) || !L.GetFirstUse(g)) continue;
+                    V init = L.GetInitializer(g);
+                    if (init && holdsAddress(init, 0)) return [NSString stringWithUTF8String:s] ?: @"?";
+                }
+                p += h[2] + h[3];
+            }
+        } catch (const std::exception &e) { }
+    } @catch (NSException *e) { }
+    return nil;                                             // unreadable: not ours to refuse
+}
+
+static NSData *moduleOf(NSData *b) {
+    require(b.length >= 88 && !memcmp(b.bytes, "MTLB", 4), @"not a metallib");
+    NSData *code = slice(b, u64(b, 0x48), u64(b, 0x50));
+    const char *first = (const char *)memmem(code.bytes, code.length, "\xde\xc0\x17\x0b", 4);
+    require(first && !memmem(first + 4, (const char *)code.bytes + code.length - first - 4, "\xde\xc0\x17\x0b", 4), @"a dynamic library with more than one module");
+    return code;
+}
 static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, NSUInteger *changedOut, NSUInteger *countOut, NSData *replacement,
-                           NSMutableDictionary *collect, NSData *(^dylib)(NSString *)) {
+                           NSData *(^dylib)(NSString *)) {
     require(b.length >= 88 && !memcmp(b.bytes, "MTLB", 4), @"not a metallib");
     loadLLVM();
     uint64_t size = u64(b, 0x10), flo = u64(b, 0x18), pubo = u64(b, 0x28), bco = u64(b, 0x48), bcs = u64(b, 0x50);
@@ -781,7 +915,6 @@ static NSData *linkLibrary(Job &job, NSData *b, NSString *__strong *listingOut, 
     auto range = [](NSDictionary *at, NSString *key) { Range r; NSValue *v = at[key]; require(v, [@"metallib entry without " stringByAppendingString:key]); [v getValue:&r size:sizeof r]; return r; };
     auto nameOf = [&](NSDictionary *at) { Range r = range(at, @"NAME"); return [[NSString alloc] initWithBytes:p0 + r.at length:r.length ? r.length - 1 : 0 encoding:NSUTF8StringEncoding]; };
     auto bodyOf = [&](NSDictionary *at) { return slice(b, bco + u64(b, range(at, @"OFFT").at + 16), u64(b, range(at, @"MDSZ").at)); };
-    if (collect) { for (auto at : entries) collect[nameOf(at)] = bodyOf(at); return nil; }
     NSMutableArray<WexFunction *> *isect = [NSMutableArray new];
     if (!dylib) for (auto at : entries) {           // intersection functions, for kernels that call them through a table
         Range t = range(at, @"TYPE");
@@ -823,7 +956,7 @@ NSData *wexStatic(NSData *library, NSData *(^dylib)(NSString *installName), NSMu
     @try {
         try {
             Job job; job.log = log;
-            return linkLibrary(job, library, NULL, changed, NULL, nil, nil, dylib);
+            return linkLibrary(job, library, NULL, changed, NULL, nil, dylib);
         } catch (const std::exception &e) { [log appendFormat:@"%s\n", e.what()]; }
     } @catch (NSException *e) { [log appendFormat:@"%@: %@\n", e.name, e.reason]; }
     return nil;

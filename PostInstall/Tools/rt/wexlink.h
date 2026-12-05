@@ -5,7 +5,9 @@ extern "C" {
 #endif
 // nil when linking failed (the reason is appended to log). *changed = number of functions that needed linking.
 NSData *wexLink(NSData *metallib, NSMutableString *log, NSString *__strong *listing, NSUInteger *changed, NSUInteger *count);
-// wexStatic: the metallib with every call into a dynamic library linked in; dylib() returns that library's metallib.
+// wexAddressTable: the name of a global in the metallib whose constant data holds an address, or nil.
+NSString *wexAddressTable(NSData *library);
+// wexStatic: also turns program-scope bindings into arguments. The metallib with every call into a dynamic library linked in; dylib() returns that library's metallib.
 // nil when anything stays unresolved. *changed = functions that took something.
 NSData *wexStatic(NSData *library, NSData *(^dylib)(NSString *installName), NSMutableString *log, NSUInteger *changed);
 // Both below return a one-function metallib "wexrt_function"; templateLibrary is a metallib holding only a kernel of that name.

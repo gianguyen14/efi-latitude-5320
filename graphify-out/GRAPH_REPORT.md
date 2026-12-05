@@ -1,18 +1,18 @@
 # Graph Report - efi-latitude-5320  (2026-12-05)
 
 ## Corpus Check
-- 163 files · ~91,442 words
+- 166 files · ~93,396 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 177 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
-- WARNING: 177 of 343 files seen (52%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
+- WARNING: 177 of 346 files seen (51%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 939 nodes · 1309 edges · 114 communities (48 shown, 66 thin omitted)
-- Extraction: 95% EXTRACTED · 5% INFERRED · 0% AMBIGUOUS · INFERRED: 59 edges (avg confidence: 0.86)
+- 950 nodes · 1329 edges · 110 communities (43 shown, 67 thin omitted)
+- Extraction: 95% EXTRACTED · 4% INFERRED · 0% AMBIGUOUS · INFERRED: 59 edges (avg confidence: 0.86)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `c44bc581`
+- Built from commit: `67f8862b`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -29,7 +29,7 @@
 - mtlleak_check.swift
 - vtbgra.c
 - metal_raytracing
-- searched
+- rec.sh
 - Audio (AppleALC)
 - PL1 Throttle History
 - Input Devices (I2C/PS2)
@@ -101,16 +101,13 @@
 - S0ixStandby.kext (labrouss 0.5.4)
 - Sleep deadlock on Tiger Lake
 - btpin.c
-- cpuclock.c
 - Metal
 - bundle.sh
 - redirect.sh
 - adapter.sh
 - pack.sh
 - builtins.sh
-- builtins_ref.h
 - BTLEAdvFixup.kext
-- airplayfix.sh
 - mesh/run.sh
 - Picture
 - vtransfer_check.swift
@@ -119,7 +116,6 @@
 - vtencode_verify.swift
 - flags.sh
 - CoreVideo
-- smcsensors.c
 - run
 - PostInstall/Tools
 
@@ -158,18 +154,18 @@
 - **GPU reset storm fix set** — handoff_context_wexnoposh, handoff_context_wexleakfix, handoff_context_wexteardownfix, handoff_context_wexnoccs [EXTRACTED 0.85]
 - **XMM 7360 modem probe/decode tools** — postinstall_tools_xmm_xmm_decode, postinstall_tools_xmm_xmm_psi, postinstall_tools_xmm_xmm_regs, postinstall_tools_xmm_xmm_reset [EXTRACTED 0.85]
 
-## Communities (114 total, 66 thin omitted)
+## Communities (110 total, 67 thin omitted)
 
 ### Community 0 - "subprocess"
 Cohesion: 0.05
-Nodes (39): freezewatch.sh, S0ixStandby PMC page, S0ixStandby kext, OpenCore config.plist, sleep_power_test.py, WEXXmmProbe property, WEXXmmPsi property, xmm_regs.py (+31 more)
+Nodes (40): config.plist (ACPI/Add), freezewatch.sh, S0ixStandby PMC page, S0ixStandby kext, OpenCore config.plist, sleep_power_test.py, WEXXmmProbe property, WEXXmmPsi property (+32 more)
 
 ### Community 1 - "WhateverXe GPU and Boot-args"
-Cohesion: 0.11
-Nodes (18): AppleIntelTGLCompat, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, App Store GPU hang (VTDecoder fixed batch 0x402db000), EFI repository (efi-latitude-5320), Bounded engine reset (-wexnoreset toggles) (+10 more)
+Cohesion: 0.06
+Nodes (33): amfi_get_out_of_my_way=0x1, AppleIntelTGLCompat, Boot-args table, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery, amfi_get_out_of_my_way=0x1 (+25 more)
 
 ### Community 2 - "wexlink.mm"
-Cohesion: 0.06
+Cohesion: 0.05
 Nodes (12): NSObject, -initWithLibrarybinaryDatadeviceerror, WexHandle, WexTable, -putat, -setBufferoffsetatIndex, -setBuffersoffsetswithRange, -setFunctionatIndex (+4 more)
 
 ### Community 3 - "query.metal"
@@ -181,8 +177,8 @@ Cohesion: 0.17
 Nodes (5): CoreMedia, -wexnohwdecode, check(), check(), VideoToolbox
 
 ### Community 5 - "CPU Power Limit (PL1/ECDPTF)"
-Cohesion: 0.08
-Nodes (22): config.plist (ACPI/Add), cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, IOPMDeepIdleSupported (Deep Idle), SSDT-DEEPIDLE.dsl, Dell EC DPTF client (ECDV.DPST) (+14 more)
+Cohesion: 0.09
+Nodes (21): cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, IOPMDeepIdleSupported (Deep Idle), SSDT-DEEPIDLE.dsl, Dell EC DPTF client (ECDV.DPST), SSDT-ECDPTF.dsl (+13 more)
 
 ### Community 7 - "Recommended BIOS settings"
 Cohesion: 0.18
@@ -193,16 +189,12 @@ Cohesion: 0.08
 Nodes (19): AppKit, AVFoundation, decodeOnce(), log(), reportNames(), spawn(), stop(), temperature() (+11 more)
 
 ### Community 9 - "mtlleak_check.swift"
-Cohesion: 0.07
-Nodes (30): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), amfi_get_out_of_my_way=0x1, Boot-args table, amfi_get_out_of_my_way=0x1, Camera / video call GPU reset storm (+22 more)
+Cohesion: 0.10
+Nodes (20): Darwin, boot-args -wexxferfix -wexvafix -wexleakfix, WhateverXe Graphics 0.4.4, WhateverXe issue 47 (Metal command buffer leak), AppleSMC, alert(), append(), sample() (+12 more)
 
 ### Community 10 - "vtbgra.c"
-Cohesion: 0.21
-Nodes (3): my_create(), my_cwo(), patched()
-
-### Community 12 - "searched"
-Cohesion: 0.40
-Nodes (3): answer(), property(), searched()
+Cohesion: 0.08
+Nodes (10): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script, my_create(), my_cwo(), patched(), answer() (+2 more)
 
 ### Community 13 - "Audio (AppleALC)"
 Cohesion: 0.33
@@ -249,8 +241,8 @@ Cohesion: 0.14
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 61 - "esp.sh"
-Cohesion: 0.39
-Nodes (7): args(), get(), put(), esp.sh script, status(), uuid(), without()
+Cohesion: 0.36
+Nodes (8): args(), get(), known(), put(), esp.sh script, status(), uuid(), without()
 
 ### Community 62 - "inst.metal"
 Cohesion: 0.14
@@ -269,7 +261,7 @@ Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 69 - "vis.metal"
-Cohesion: 0.18
+Cohesion: 0.20
 Nodes (5): Edit, Op, Params, k, vis()
 
 ### Community 70 - "primgeo.metal"
@@ -277,8 +269,8 @@ Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 73 - "pack.metal"
-Cohesion: 0.13
-Nodes (27): half(), k0(), k1(), k10(), k11(), k12(), k13(), k14() (+19 more)
+Cohesion: 0.10
+Nodes (33): half(), k0(), k1(), k10(), k11(), k12(), k13(), k14() (+25 more)
 
 ### Community 79 - "WexMeshEncoder"
 Cohesion: 0.08
@@ -297,12 +289,8 @@ Cohesion: 0.25
 Nodes (9): USB port map, Display Sleep workaround (pmset), AppleIntelFramebuffer slow ack, pmset parameters, Sleep deadlock on Tiger Lake, USB wake assertions (2.4G receiver, 58200), Deep Idle sleep (S0ixStandby), pmset display-sleep workaround (+1 more)
 
 ### Community 86 - "btpin.c"
-Cohesion: 0.14
-Nodes (8): BlueToolFixup/BTLEAdvFixup, bluetoothd, addChunk(), main(), matches(), parsePatterns(), scan(), x86Slice()
-
-### Community 87 - "cpuclock.c"
-Cohesion: 0.15
-Nodes (6): powermetrics, now(), run(), cpulimit_probe.sh script, main(), now()
+Cohesion: 0.05
+Nodes (23): BlueToolFixup/BTLEAdvFixup, bluetoothd, powermetrics, addChunk(), main(), matches(), parsePatterns(), scan() (+15 more)
 
 ### Community 89 - "Metal"
 Cohesion: 0.19
@@ -316,17 +304,9 @@ Nodes (3): inside(), redirect.sh script, TEMPORAL
 Cohesion: 0.54
 Nodes (7): asuser(), finish(), place(), putback(), adapter.sh script, check(), sha()
 
-### Community 95 - "builtins_ref.h"
-Cohesion: 0.18
-Nodes (9): main(), want(), ref_from_rgb9e5(), ref_from_small(), ref_input(), ref_rg11b10(), ref_rgb9e5(), ref_small() (+1 more)
-
 ### Community 96 - "BTLEAdvFixup.kext"
 Cohesion: 0.29
 Nodes (7): BTLEAdvFixup 0.9.1, IntelBTPatcher.kext, AirDrop via ForbiddenItlwm AWDL, BlueToolFixup.kext, BTLEAdvFixup.kext, btpin LaunchDaemon, btpin (README 2.5)
-
-### Community 97 - "airplayfix.sh"
-Cohesion: 0.33
-Nodes (4): ControlCenter, airplayfix.sh script, install_airplayfix.sh script, uninstall_airplayfix.sh script
 
 ### Community 100 - "Picture"
 Cohesion: 0.12
@@ -344,10 +324,6 @@ Nodes (4): expectedLuma(), fill(), gradient(), measure()
 Cohesion: 0.33
 Nodes (4): CoreGraphics, CoreVideo, ms(), pct()
 
-### Community 111 - "smcsensors.c"
-Cohesion: 0.43
-Nodes (5): AppleSMC, call(), k4(), main(), rd()
-
 ### Community 113 - "PostInstall/Tools"
 Cohesion: 0.40
 Nodes (4): WEXRaplProbe property, WhateverXe kext, PostInstall/Tools, wexcapture.sh script
@@ -364,20 +340,20 @@ Nodes (4): WEXRaplProbe property, WhateverXe kext, PostInstall/Tools, wexcapture
 
 ## Knowledge Gaps
 - **171 isolated node(s):** `-initWithLibrarybinaryDatadeviceerror`, `-conformsToProtocol`, `-forwardInvocation`, `-isKindOfClass`, `-memoryBarrierWithResourcescountafterStagesbeforeStages` (+166 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 421 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **66 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 425 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **67 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `half()` connect `pack.metal` to `builtins_ref.h`?**
-  _High betweenness centrality (0.264) - this node is a cross-community bridge._
+- **Why does `half()` connect `pack.metal` to `btpin.c`?**
+  _High betweenness centrality (0.267) - this node is a cross-community bridge._
 - **What connects `-initWithLibrarybinaryDatadeviceerror`, `-conformsToProtocol`, `-forwardInvocation` to the rest of the system?**
   _171 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `subprocess` be split into smaller, more focused modules?**
-  _Cohesion score 0.05432098765432099 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.05163511187607573 - nodes in this community are weakly interconnected._
 - **Should `WhateverXe GPU and Boot-args` be split into smaller, more focused modules?**
-  _Cohesion score 0.1111111111111111 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.06439393939393939 - nodes in this community are weakly interconnected._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._

@@ -395,8 +395,101 @@ static bool fitsCall(WexFunction *f, NSString *ret, NSArray<NSString *> *types) 
     }
     return true;
 }
+// ---- recursion. The compiler cannot have it (its service dies), and it inlines every call: a cycle becomes a copy of
+// itself per level, as deep as the code stays small, and the level after the last returns nothing in particular. Metal
+// leaves calls beyond the pipeline's maxCallStackDepth undefined, so a pipeline that declares no more than the levels
+// made here behaves as it should; rtshim.m refuses one that declares more.
+static NSMutableDictionary<NSString *, NSNumber *> *depths() {
+    static NSMutableDictionary *d; static dispatch_once_t once; dispatch_once(&once, ^{ d = [NSMutableDictionary new]; }); return d;
+}
+NSUInteger wexRecursionLimit(NSString *kernel) { @synchronized (depths()) { return depths()[kernel].unsignedIntegerValue; } }
+// the definition in 'block' under another name, private to the module
+static NSString *renamed(NSString *block, NSString *from, NSString *to) {
+    NSString *out = [block stringByReplacingCharactersInRange:[block rangeOfString:[NSString stringWithFormat:@"@%@(", from]] withString:[NSString stringWithFormat:@"@%@(", to]];
+    return replaceWith(out, @"\\Adefine (?:internal )?", @"define internal ");
+}
+static NSString *unrolled(Job &job, NSString *text, NSString *kernel) {
+    NSString *const BLOCK = @"(?ms)^define [^\\n]*?@[\\w.$]+\\([^\\n]*\\{\\n.*?^\\}$", *const NAME = @"^define [^\\n]*?@([\\w.$]+)\\(";
+    NSString *const CALL = @"\\bcall [^@\\n]*@([\\w.$]+)\\(";
+    NSMutableDictionary<NSString *, NSString *> *body = [NSMutableDictionary new]; NSMutableArray<NSString *> *order = [NSMutableArray new];
+    for (NSString *b in findall(text, BLOCK, 0)) { NSString *n = need(b, NAME, 0, @"unnamed function")[1]; body[n] = b; [order addObject:n]; }
+    NSMutableDictionary<NSString *, NSArray *> *calls = [NSMutableDictionary new];
+    for (NSString *n in order) { NSMutableArray *c = [NSMutableArray new]; for (NSString *x in findall(body[n], CALL, 0)) if (body[x]) [c addObject:x]; calls[n] = c; }
+    // reach[a]: what a calls, directly or not. A cycle is the functions that reach each other.
+    NSMutableDictionary<NSString *, NSMutableSet *> *reach = [NSMutableDictionary new];
+    for (NSString *n in order) {
+        NSMutableSet *seen = [NSMutableSet new]; NSMutableArray *todo = [calls[n] mutableCopy];
+        while (todo.count) { NSString *x = todo.lastObject; [todo removeLastObject]; if (![seen containsObject:x]) { [seen addObject:x]; [todo addObjectsFromArray:calls[x]]; } }
+        reach[n] = seen;
+    }
+    NSMutableSet *done = [NSMutableSet new];
+    for (NSString *first in order) {
+        if (![reach[first] containsObject:first] || [done containsObject:first]) continue;
+        NSMutableArray<NSString *> *cycle = [NSMutableArray new];
+        for (NSString *n in order) if ([reach[first] containsObject:n] && [reach[n] containsObject:first]) [cycle addObject:n];
+        [done addObjectsFromArray:cycle];
+        // the calls that close a cycle, found depth first; without them what is left runs downhill
+        NSMutableSet *back = [NSMutableSet new], *open = [NSMutableSet new], *closed = [NSMutableSet new];
+        __block void (^__weak weakWalk)(NSString *);
+        void (^walk)(NSString *) = ^(NSString *n) {
+            [open addObject:n];
+            for (NSString *x in calls[n]) if ([cycle containsObject:x]) {
+                if ([open containsObject:x]) [back addObject:@[n, x]]; else if (![closed containsObject:x]) weakWalk(x);
+            }
+            [open removeObject:n]; [closed addObject:n];
+        };
+        weakWalk = walk;
+        for (NSString *n in cycle) if (![closed containsObject:n]) walk(n);
+        // how many times one level repeats the next: the code grows by this factor per level
+        NSMutableDictionary<NSString *, NSNumber *> *ways = [NSMutableDictionary new];
+        __block NSUInteger (^__weak weakCount)(NSString *);
+        NSUInteger (^count)(NSString *) = ^NSUInteger(NSString *n) {
+            if (ways[n]) return ways[n].unsignedIntegerValue;
+            NSUInteger total = 0;
+            for (NSString *x in calls[n]) if ([cycle containsObject:x]) total += [back containsObject:@[n, x]] ? 1 : weakCount(x);
+            total = MIN(total, (NSUInteger)4096); ways[n] = @(total); return total;
+        };
+        weakCount = count;
+        NSUInteger factor = 1; for (NSArray *e in back) factor = MAX(factor, count(e[1]));
+        NSUInteger levels = 32;
+        if (factor > 1) { levels = 0; for (NSUInteger size = factor; size <= 4096; size *= factor) levels++; }
+        require(levels, [kernel stringByAppendingString:@": recursion that branches this widely cannot be unrolled"]);
+        NSString *(^at)(NSString *, NSUInteger) = ^NSString *(NSString *n, NSUInteger k) { return k ? [NSString stringWithFormat:@"%@.__wex_level%lu", n, k] : n; };
+        for (NSString *n in cycle) {
+            NSMutableArray *copies = [NSMutableArray new];
+            for (NSUInteger k = 0; k <= levels; k++) {
+                NSString *copy = sub(body[n], CALL, 0, ^NSString *(NSArray<NSString *> *m) {
+                    if (![cycle containsObject:m[1]]) return m[0];
+                    NSString *to = at(m[1], k + ([back containsObject:@[n, m[1]]] ? 1 : 0));
+                    return [[m[0] substringToIndex:[m[0] length] - [m[1] length] - 1] stringByAppendingFormat:@"%@(", to];
+                });
+                if (k) copy = renamed(copy, n, at(n, k));
+                [copies addObject:copy];
+            }
+            // past the last level
+            bool called = false; for (NSArray *e in back) called |= [e[1] isEqualToString:n];
+            if (called) {
+                NSString *header = [body[n] componentsSeparatedByString:@"\n"][0];
+                header = renamed(header, n, at(n, levels + 1));
+                NSString *ret = need([header componentsSeparatedByString:@"@"][0], [TY stringByAppendingString:@" $|\\bvoid $"], 0, @"unreadable return type")[0];
+                ret = trim(ret);
+                [copies addObject:[NSString stringWithFormat:@"%@\n  ret %@\n}", header, [ret isEqualToString:@"void"] ? ret : [ret stringByAppendingString:@" undef"]]];
+            }
+            text = [text stringByReplacingOccurrencesOfString:body[n] withString:join(copies, @"\n\n") options:NSLiteralSearch range:NSMakeRange(0, text.length)];
+        }
+        [job.log appendFormat:@"%@ recursion through ['%@'] unrolled %lu levels\n", kernel, join(cycle, @"', '"), levels];
+        @synchronized (depths()) { depths()[kernel] = @(depths()[kernel] ? MIN(levels, depths()[kernel].unsignedIntegerValue) : levels); }
+    }
+    return text;
+}
 static NSString *emulateVisible(Job &job, NSString *text, NSArray<WexFunction *> *funcs, NSString *what) {
     text = oneCopyOfEachConstant(text);
+    for (WexFunction *f in funcs) {                // a visible function calling another by name: that one was renamed
+        NSString *ref = [esc(f.name) stringByAppendingString:@"(?:\\.MTL_VISIBLE_FN_REF)?"];
+        NSString *declared = [NSString stringWithFormat:@"^declare [^\\n]*@%@\\([^\\n]*\\n", ref];
+        if (!search(text, declared, M)) continue;
+        text = replaceWith(drop(text, declared, M), [NSString stringWithFormat:@"@%@(?![\\w.$])", ref], [@"@" stringByAppendingString:f.symbol]);
+    }
     NSMutableArray *sigs = [NSMutableArray new], *extra = [NSMutableArray new]; NSMutableSet *reached = [NSMutableSet new];
     text = sub(text, @"^  (?:(%[\\w.]+) = )?(?:tail |musttail |notail )?call ((?:(?:fast|nnan|ninf|nsz|arcp|contract|afn|reassoc) )*)([^@\\n]+?) (%[\\w.]+)\\((.*)\\)(?: #\\d+)?(?:, ![^\\n]*)?$", M, ^NSString *(NSArray<NSString *> *m) {
         if ([m[3] hasPrefix:@"air_"]) return m[0];     // Apple's runtime calling an intersection function table entry
@@ -439,7 +532,7 @@ static NSString *emulateVisible(Job &job, NSString *text, NSArray<WexFunction *>
         return [NSString stringWithFormat:@"  %@call %@ @__wex_vcall%lu(%@ %@%@)", [m[1] length] ? [m[1] stringByAppendingString:@" = "] : @"", ret, [sigs indexOfObject:key], fnty, m[4], join(whole, @"")];
     });
     for (WexFunction *f in funcs) [job.log appendFormat:@"%@ visible function %@ %@\n", what, f.name, [reached containsObject:f.name] ? @"reachable" : @"matches no call here"];
-    return withDefinitions(asBuffers(ownTableFunctions(text, extra), @"visible_function_table"), extra);
+    return unrolled(job, withDefinitions(asBuffers(ownTableFunctions(text, extra), @"visible_function_table"), extra), what);
 }
 
 // ---- linking (link.py)

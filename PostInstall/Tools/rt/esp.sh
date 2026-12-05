@@ -6,6 +6,8 @@
 #   sudo sh esp.sh quiet       put the picker settings back as before (keeps -wexrt)
 #   sudo sh esp.sh off         only remove -wexrt (the new kext then leaves the Metal driver alone)
 #   sudo sh esp.sh restore     put the backed up kext and config.plist back
+# The EFI in this repo carries the new kext but not -wexrt: without the driver copy the argument would point new Metal
+# processes at a bundle that is not there. On a new system install the copy first (see README), then run "install".
 # The Metal driver is switched 3 minutes after boot: whatever is opened before that keeps the stock one.
 # If the machine does not get that far, pick Recovery in the picker (space shows it), open Terminal:
 #   diskutil mount disk0s1
@@ -28,6 +30,8 @@ trap finish EXIT
 oc=$root/EFI/OC; kext=$oc/Kexts/WhateverXe.kext; config=$oc/config.plist; onesp=$root/wexrt-backup
 [ -f "$config" ] && [ -d "$kext" ] || { echo "STOP: no OpenCore with WhateverXe in $oc"; exit 1; }
 uuid() { dwarfdump --uuid "$1/Contents/MacOS/WhateverXe" 2>/dev/null | awk '{print $2}'; }
+# what may be backed up: the build the new one was made from, or the new one itself (an ESP made from this repo)
+known() { [ "$(uuid "$1")" = "$base" ] || [ "$(uuid "$1")" = "$(uuid "$new")" ]; }
 get() { /usr/libexec/PlistBuddy -c "Print $2" "$1"; }
 put() { /usr/libexec/PlistBuddy -c "Set $1 $2" "$config"; plutil -lint "$config" >/dev/null; [ "$(get "$config" "$1")" = "$2" ] || { echo "STOP: could not set $1, run: sudo sh esp.sh restore"; exit 1; }; }
 args() { get "$config" "$key"; }
@@ -50,7 +54,7 @@ install)
         mkdir -p "$backup" && cp -R "$kext" "$backup/" && cp "$config" "$backup/config.plist"
         [ "$(id -u)" != 0 ] || chown -R "$user" "$backup"
     fi
-    [ "$(uuid "$backup/WhateverXe.kext")" = "$base" ] || { echo "STOP: backup in $backup is not the expected build"; exit 1; }
+    known "$backup/WhateverXe.kext" || { echo "STOP: backup in $backup is not an expected build"; exit 1; }
     mkdir -p "$onesp"
     rm -rf "$onesp/WhateverXe.kext"; cp -R "$backup/WhateverXe.kext" "$onesp/"; cp "$backup/config.plist" "$onesp/config.plist"
     cat > "$onesp/restore.sh" <<'END'
@@ -64,7 +68,7 @@ cp "$b/config.plist" "$oc/config.plist"
 sync
 echo "restored; restart"
 END
-    [ "$(uuid "$onesp/WhateverXe.kext")" = "$base" ] && cmp -s "$onesp/config.plist" "$backup/config.plist" || { echo "STOP: backup on the ESP failed; nothing else was changed"; exit 1; }
+    known "$onesp/WhateverXe.kext" && cmp -s "$onesp/config.plist" "$backup/config.plist" || { echo "STOP: backup on the ESP failed; nothing else was changed"; exit 1; }
     rm -rf "$kext"; cp -R "$new" "$kext"
     [ "$(uuid "$kext")" = "$(uuid "$new")" ] || { echo "STOP: copy failed, run: sudo sh esp.sh restore"; exit 1; }
     put "$key" "$(without) -wexrt"

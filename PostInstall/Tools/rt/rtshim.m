@@ -102,6 +102,19 @@ static MTLComputePipelineDescriptor *joined(MTLComputePipelineDescriptor *p) {
     MTLComputePipelineDescriptor *q = [p copy]; q.computeFunction = f; q.linkedFunctions = [MTLLinkedFunctions new]; return q;
 }
 #endif
+#ifdef WEXNATIVE
+// a recursive kernel whose pipeline asks for more levels than were unrolled: refused, as it would compute something else
+static BOOL tooDeep(MTLComputePipelineDescriptor *p, NSError **error) {
+    NSUInteger levels = wexRecursionLimit(p.computeFunction.name);
+    if (!levels || p.maxCallStackDepth <= levels) return NO;
+    NSString *why = [NSString stringWithFormat:@"%@: maxCallStackDepth %lu, but recursion is only unrolled %lu levels on this GPU", p.computeFunction.name, (unsigned long)p.maxCallStackDepth, (unsigned long)levels];
+    fprintf(stderr, "rtshim: %s\n", why.UTF8String);
+    if (error) *error = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey: why}];
+    return YES;
+}
+#else
+static BOOL tooDeep(MTLComputePipelineDescriptor *p, NSError **error) { return NO; }
+#endif
 static MTLComputePipelineDescriptor *unlinked(MTLComputePipelineDescriptor *p) {
     NSArray<id<MTLFunction>> *f = p.linkedFunctions.functions;
     if (!f.count) return p;
@@ -202,14 +215,18 @@ static void functionTables(id<MTLDevice> d) {
     }), "@@:@");
     SEL withDesc = @selector(newComputePipelineStateWithDescriptor:options:reflection:error:);
     __block IMP odesc = replace(object_getClass(d), withDesc, ^id(id self, MTLComputePipelineDescriptor *p, NSUInteger o, id *r, NSError **e) {
+        if (tooDeep(p, e)) return nil;
         return ((id (*)(id, SEL, id, NSUInteger, id *, NSError **))odesc)(self, withDesc, unlinked(p), o, r, e);
     });
     SEL plain = @selector(newComputePipelineStateWithDescriptor:error:);
     __block IMP oplain = replace(object_getClass(d), plain, ^id(id self, MTLComputePipelineDescriptor *p, NSError **e) {
+        if (tooDeep(p, e)) return nil;
         return ((id (*)(id, SEL, id, NSError **))oplain)(self, plain, unlinked(p), e);
     });
     SEL later = @selector(newComputePipelineStateWithDescriptor:options:completionHandler:);
     __block IMP olater = replace(object_getClass(d), later, ^void(id self, MTLComputePipelineDescriptor *p, NSUInteger o, id h) {
+        NSError *why = nil;
+        if (tooDeep(p, &why)) { ((void (^)(id, id, NSError *))h)(nil, nil, why); return; }
         ((void (*)(id, SEL, id, NSUInteger, id))olater)(self, later, unlinked(p), o, h);
     });
     // The Intel encoders have no (or non-working) function table setters; programs also bind empty visible tables.

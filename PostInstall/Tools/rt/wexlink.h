@@ -5,6 +5,8 @@ extern "C" {
 #endif
 // nil when linking failed (the reason is appended to log). *changed = number of functions that needed linking.
 NSData *wexLink(NSData *metallib, NSMutableString *log, NSString *__strong *listing, NSUInteger *changed, NSUInteger *count);
+// wexRecursionLimit: how many levels of recursion the kernel of that name was unrolled to; 0 when it does not recurse.
+NSUInteger wexRecursionLimit(NSString *kernel);
 // wexAddressTable: the name of a global in the metallib whose constant data holds an address, or nil.
 NSString *wexAddressTable(NSData *library);
 // wexStatic: also turns program-scope bindings into arguments. The metallib with every call into a dynamic library linked in; dylib() returns that library's metallib.

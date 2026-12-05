@@ -19,6 +19,7 @@ step features    sh "$here/features.sh" run
 step flags       sh "$here/flags.sh" run
 step dylib       sh "$here/../rt/dylib.sh" run
 step recursion   sh "$here/../rt/rec.sh" run
+for m in linked binary added; do step "tables in argument buffers ($m)" env MODE=$m sh "$here/../rt/argtab.sh" run; done
 for c in full cells object objects threads indirect indirectobject toomany arrays mixed large full1024 odd lines points; do
     step "mesh $c" sh "$here/../mesh/run.sh" run $c
 done

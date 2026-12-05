@@ -293,10 +293,21 @@ static NSString *ownTableFunctions(NSString *text, NSMutableArray *extra) {
     }
     return text;
 }
-// the table argument becomes a plain buffer at the same index
+// The table argument becomes a plain buffer at the same index. Members of argument buffers too, arrays of tables
+// included: the driver gives a table member no slot of its own, so every one left as it is lands on offset 0.
 static NSString *asBuffers(NSString *text, NSString *kind) {
-    return sub(text, [NSString stringWithFormat:@"!\"air\\.%@\", !\"air\\.location_index\", i32 (\\d+), i32 1, !\"air\\.read(?:_write)?\"", kind], 0, ^(NSArray *g) {
-        return [NSString stringWithFormat:@"!\"air.buffer\", !\"air.location_index\", i32 %@, i32 1, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4", g[1]];
+    // an array<table, N> member is described like a texture array; a buffer array is described as a C array of N
+    for (NSString *line in findall(text, [NSString stringWithFormat:@"^!\\d+ = !\\{i32 \\d+, !\"air\\.%@\", !\"air\\.location_index\", i32 \\d+, i32 \\d+,[^\\n]*$", kind], M)) {
+        NSArray *g = need(line, @"^(!\\d+) = .*!\"air\\.location_index\", i32 \\d+, i32 (\\d+),", 0, @"unreadable table member");
+        if ([g[2] intValue] == 1) continue;
+        NSUInteger found = 0;
+        text = sub(text, [NSString stringWithFormat:@"i32 (\\d+), i32 \\d+, i32 0, !\"[^\"]*\", !\"([^\"]*)\", !\"air\\.indirect_argument\", %@(?!\\d)", g[1]], 0, ^(NSArray *m) {
+            return [NSString stringWithFormat:@"i32 %@, i32 8, i32 %@, !\"uint\", !\"%@\", !\"air.indirect_argument\", %@", m[1], g[2], m[2], g[1]];
+        }, &found);
+        if (found) text = [text stringByReplacingOccurrencesOfString:line withString:[line stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@", i32 %@, !\"air.read", g[2]] withString:@", i32 1, !\"air.read"]];
+    }
+    return sub(text, [NSString stringWithFormat:@"!\"air\\.%@\", !\"air\\.location_index\", i32 (\\d+), i32 (\\d+), !\"air\\.read(?:_write)?\"", kind], 0, ^(NSArray *g) {
+        return [NSString stringWithFormat:@"!\"air.buffer\", !\"air.location_index\", i32 %@, i32 %@, !\"air.read\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4", g[1], g[2]];
     });
 }
 static NSString *withDefinitions(NSString *text, NSArray *extra) {

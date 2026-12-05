@@ -26,6 +26,7 @@ static uint32_t functionId(NSString *name) { return (uint32_t)crc32(0, (const By
 @property(nonatomic) NSUInteger functionCount; @property(nonatomic, copy) NSString *label; @property(nonatomic, strong) id<MTLDevice> device;
 @end
 @implementation WexTable
+- (MTLResourceID)gpuResourceID { MTLResourceID r; uint64_t a = self.buffer.gpuAddress; memcpy(&r, &a, 8); return r; }   // for programs that write argument buffers themselves
 - (void)put:(uint32_t)fid at:(NSUInteger)i { NSAssert(i < self.functionCount, @"table index out of range"); ((uint32_t *)self.buffer.contents)[64 + i] = fid; }
 - (void)setFunction:(WexHandle *)h atIndex:(NSUInteger)i { [self put:h ? functionId(h.name) : 0 at:i]; }
 - (void)setFunctions:(const __unsafe_unretained id[])h withRange:(NSRange)r { for (NSUInteger i = 0; i < r.length; i++) [self setFunction:h[i] atIndex:r.location + i]; }
@@ -142,6 +143,37 @@ static MTLRenderPipelineDescriptor *unlinkedRender(MTLRenderPipelineDescriptor *
     return q;
 }
 // the same for render pipelines and render encoders
+// Function tables inside argument buffers: the driver's encoder has no setter for them. A slot holds the address of the
+// shim's table, as the lowered kernels expect.
+static void argumentTables(void) {
+    Class c = NSClassFromString(@"MTLIGAccelIndirectArgumentEncoder");
+    if (!c) { fprintf(stderr, "rtshim: function tables in argument buffers left unsupported: no argument encoder class\n"); return; }
+    for (NSString *kind in @[@"Visible", @"Intersection"]) {
+        void (^one)(id, id, NSUInteger) = ^(id self, id table, NSUInteger i) {
+            if (table && ![table isKindOfClass:WexTable.class]) { fprintf(stderr, "rtshim: a function table this shim did not create\n"); abort(); }
+            [(id<MTLArgumentEncoder>)self setBuffer:((WexTable *)table).buffer offset:0 atIndex:i];
+        };
+        class_replaceMethod(c, NSSelectorFromString([NSString stringWithFormat:@"set%@FunctionTable:atBufferIndex:", kind]), imp_implementationWithBlock(one), "v@:@Q");
+        class_replaceMethod(c, NSSelectorFromString([NSString stringWithFormat:@"set%@FunctionTables:withBufferRange:", kind]), imp_implementationWithBlock(^(id self, const __unsafe_unretained id *t, NSRange r) {
+            for (NSUInteger i = 0; i < r.length; i++) one(self, t[i], r.location + i);
+        }), "v@:^@{_NSRange=QQ}");
+    }
+}
+// useResources: with the shim's tables among them: the driver gets their buffers
+static void useMany(Class e, SEL use) {
+    Method m = class_getInstanceMethod(e, use); if (!m) return;
+    IMP old = method_getImplementation(m); BOOL stages = sel_isEqual(use, @selector(useResources:count:usage:stages:));
+    void (^forward)(id, const __unsafe_unretained id *, NSUInteger, NSUInteger, NSUInteger) = ^(id self, const __unsafe_unretained id *r, NSUInteger n, NSUInteger u, NSUInteger s) {
+        __unsafe_unretained id *real = (__unsafe_unretained id *)calloc(MAX(n, 1), sizeof(id));
+        for (NSUInteger i = 0; i < n; i++) real[i] = [r[i] isKindOfClass:WexTable.class] ? ((WexTable *)r[i]).buffer : r[i];
+        if (stages) ((void (*)(id, SEL, const __unsafe_unretained id *, NSUInteger, NSUInteger, NSUInteger))old)(self, use, real, n, u, s);
+        else ((void (*)(id, SEL, const __unsafe_unretained id *, NSUInteger, NSUInteger))old)(self, use, real, n, u);
+        free(real);
+    };
+    IMP new = stages ? imp_implementationWithBlock(^(id self, const __unsafe_unretained id *r, NSUInteger n, NSUInteger u, NSUInteger s) { forward(self, r, n, u, s); })
+                     : imp_implementationWithBlock(^(id self, const __unsafe_unretained id *r, NSUInteger n, NSUInteger u) { forward(self, r, n, u, 0); });
+    class_replaceMethod(e, use, new, method_getTypeEncoding(m));
+}
 static void renderTables(id<MTLDevice> d, id<MTLLibrary> l, Class device) {
     NSError *err = nil;
     MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
@@ -192,7 +224,28 @@ static void renderTables(id<MTLDevice> d, id<MTLLibrary> l, Class device) {
         SEL use = @selector(useResource:usage:stages:); Method m = class_getInstanceMethod(e, use);
         if (m) { IMP ou = method_getImplementation(m); class_replaceMethod(e, use, imp_implementationWithBlock(^(id self, id r, NSUInteger u, MTLRenderStages s) {
             ((void (*)(id, SEL, id, NSUInteger, MTLRenderStages))ou)(self, use, [r isKindOfClass:WexTable.class] ? ((WexTable *)r).buffer : r, u, s); }), method_getTypeEncoding(m)); }
+        useMany(e, @selector(useResources:count:usage:stages:));
     }
+}
+// Adding binary functions to a pipeline: the driver does not implement it. Functions are linked into the kernel here, so
+// the larger pipeline is simply built again from the first one's descriptor; tables hold names and carry over.
+static char addableKey;
+static id addable(id state, MTLComputePipelineDescriptor *p) {
+    if (state && p.supportAddingBinaryFunctions) objc_setAssociatedObject(state, &addableKey, [p copy], OBJC_ASSOCIATION_RETAIN);
+    return state;
+}
+static void addingFunctions(Class pc) {
+    class_replaceMethod(pc, @selector(newComputePipelineStateWithAdditionalBinaryFunctions:error:), imp_implementationWithBlock(^id __attribute__((ns_returns_retained))(id<MTLComputePipelineState> self, NSArray<id<MTLFunction>> *more, NSError **e) {
+        MTLComputePipelineDescriptor *first = objc_getAssociatedObject(self, &addableKey);
+        if (!first) {
+            if (e) *e = [NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorUnsupported userInfo:@{NSLocalizedDescriptionKey: @"wexrt: this pipeline was not made from a descriptor with supportAddingBinaryFunctions"}];
+            return nil;
+        }
+        MTLComputePipelineDescriptor *p = [first copy];
+        MTLLinkedFunctions *l = [p.linkedFunctions copy] ?: [MTLLinkedFunctions new];
+        l.binaryFunctions = [l.binaryFunctions ?: @[] arrayByAddingObjectsFromArray:more]; p.linkedFunctions = l;
+        return [self.device newComputePipelineStateWithDescriptor:p options:0 reflection:nil error:e];     // through the hooks below
+    }), "@@:@^@");
 }
 static void functionTables(id<MTLDevice> d) {
     NSError *err = nil;
@@ -210,24 +263,26 @@ static void functionTables(id<MTLDevice> d) {
     }), "@@:@");
     SEL vs = @selector(newVisibleFunctionTableWithDescriptor:);
     renderTables(d, l, object_getClass(d));
+    addingFunctions(pc);
     class_replaceMethod(pc, vs, imp_implementationWithBlock(^id __attribute__((ns_returns_retained))(id<MTLComputePipelineState> self, MTLVisibleFunctionTableDescriptor *desc) {
         return newTable(self.device, desc.functionCount);
     }), "@@:@");
     SEL withDesc = @selector(newComputePipelineStateWithDescriptor:options:reflection:error:);
     __block IMP odesc = replace(object_getClass(d), withDesc, ^id(id self, MTLComputePipelineDescriptor *p, NSUInteger o, id *r, NSError **e) {
         if (tooDeep(p, e)) return nil;
-        return ((id (*)(id, SEL, id, NSUInteger, id *, NSError **))odesc)(self, withDesc, unlinked(p), o, r, e);
+        return addable(((id (*)(id, SEL, id, NSUInteger, id *, NSError **))odesc)(self, withDesc, unlinked(p), o, r, e), p);
     });
     SEL plain = @selector(newComputePipelineStateWithDescriptor:error:);
     __block IMP oplain = replace(object_getClass(d), plain, ^id(id self, MTLComputePipelineDescriptor *p, NSError **e) {
         if (tooDeep(p, e)) return nil;
-        return ((id (*)(id, SEL, id, NSError **))oplain)(self, plain, unlinked(p), e);
+        return addable(((id (*)(id, SEL, id, NSError **))oplain)(self, plain, unlinked(p), e), p);
     });
     SEL later = @selector(newComputePipelineStateWithDescriptor:options:completionHandler:);
     __block IMP olater = replace(object_getClass(d), later, ^void(id self, MTLComputePipelineDescriptor *p, NSUInteger o, id h) {
         NSError *why = nil;
         if (tooDeep(p, &why)) { ((void (^)(id, id, NSError *))h)(nil, nil, why); return; }
-        ((void (*)(id, SEL, id, NSUInteger, id))olater)(self, later, unlinked(p), o, h);
+        MTLComputePipelineDescriptor *asked = [p copy];
+        ((void (*)(id, SEL, id, NSUInteger, id))olater)(self, later, unlinked(p), o, ^(id state, id reflection, NSError *error) { ((void (^)(id, id, NSError *))h)(addable(state, asked), reflection, error); });
     });
     // The Intel encoders have no (or non-working) function table setters; programs also bind empty visible tables.
     id<MTLCommandBuffer> c = [[d newCommandQueue] commandBuffer]; id<MTLComputeCommandEncoder> x = [c computeCommandEncoder];
@@ -242,7 +297,9 @@ static void functionTables(id<MTLDevice> d) {
         SEL use = @selector(useResource:usage:); Method m = class_getInstanceMethod(e, use);
         if (m) { IMP ou = method_getImplementation(m); class_replaceMethod(e, use, imp_implementationWithBlock(^(id self, id r, NSUInteger u) {
             ((void (*)(id, SEL, id, NSUInteger))ou)(self, use, [r isKindOfClass:WexTable.class] ? ((WexTable *)r).buffer : r, u); }), method_getTypeEncoding(m)); }
+        useMany(e, @selector(useResources:count:usage:));
     }
+    argumentTables();
 }
 static void tablesOnce(id<MTLDevice> d) {   // needs a working device and compiles a probe: only for ray tracing programs
     static dispatch_once_t once; dispatch_once(&once, ^{ functionTables(d); });
@@ -293,6 +350,16 @@ static void install(Class c) {
     if (getenv("WEXRT_METAL3")) {
         SEL family = @selector(supportsFamily:);
         __block IMP ofamily = replace(c, family, ^BOOL(id self, NSInteger f) { return f == 5001 || ((BOOL (*)(id, SEL, NSInteger))ofamily)(self, family, f); });
+        replace(c, @selector(supportsFunctionPointers), ^BOOL(id self) { return YES; });        // rt/argtab.sh, rec.sh, vis.sh
+        // Once function pointers are reported, Metal sends a function asked for "compiled to binary" down a path this
+        // driver lacks, and crashes. Functions are linked into their kernels here, so the request is dropped.
+        Class library = NSClassFromString(@"_MTLLibrary");
+        MTLFunctionDescriptor *(^linkable)(MTLFunctionDescriptor *) = ^(MTLFunctionDescriptor *d) {
+            MTLFunctionDescriptor *copy = [d copy]; copy.options &= ~(MTLFunctionOptions)MTLFunctionOptionCompileToBinary; return copy;
+        };
+        SEL plain = @selector(newFunctionWithDescriptor:error:), later = @selector(newFunctionWithDescriptor:completionHandler:);
+        __block IMP oplain = replace(library, plain, ^id(id self, MTLFunctionDescriptor *d, NSError **e) { return ((id (*)(id, SEL, id, NSError **))oplain)(self, plain, linkable(d), e); });
+        __block IMP olater = replace(library, later, ^void(id self, MTLFunctionDescriptor *d, id h) { ((void (*)(id, SEL, id, id))olater)(self, later, linkable(d), h); });
     }
     SEL data = @selector(newLibraryWithData:error:);
     origData = method_getImplementation(class_getInstanceMethod(c, data));

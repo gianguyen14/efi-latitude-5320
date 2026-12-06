@@ -6,7 +6,7 @@
 // Added later: indirect threads (group counts worked out by a small kernel; group size read from the buffer when the CPU can see
 // it), counter heaps (times between the command buffer's GPU start and end, in recording order), acceleration structure build,
 // refit, copy and compact (Metal 3 descriptors; instances are rewritten from ids to indices at replay), tile pipelines (passed to
-// Metal 3, which this device refuses: no tile shaders), empty MTL4Archive, texture/sampler ids the driver only hands out after
+// Metal 3, which this device refuses: no tile shaders; so imageblock tile kernels in source libraries are rewritten as compute kernels over the attachments, see tileToCompute), empty MTL4Archive, texture/sampler ids the driver only hands out after
 // an argument encoder has written the object (done once on first use, so ids a CPU writes into a buffer reach the shader).
 // What stands in for what:
 //   argument table      buffer addresses are looked up among the buffers this process created (device and heap
@@ -69,9 +69,15 @@ static id<MTLBuffer> bufferAt(uint64_t address, NSUInteger *offset) {
 static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i = byId.find(resource); return i == byId.end() ? nil : i->second; } }
 
 // ---- recording ------------------------------------------------------------------------------------------------------------
+// A tile pipeline: the tile function, turned into a compute kernel over the attachments (this device has no tile shaders)
+@interface WexM4TilePipeline : NSObject <MTLRenderPipelineState> { @public id<MTLComputePipelineState> pso; NSArray<NSNumber *> *colors; id<MTLDevice> dev; } @property (copy) NSString *label; @end
+@implementation WexM4TilePipeline
+@synthesize label;
+- (id<MTLDevice>)device { return dev; }
+@end
 @interface WexM4Run : NSObject {
 @public
-    id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> ce; id<MTLBlitCommandEncoder> be; id<MTLRenderCommandEncoder> re; NSArray *sets; id lastPipeline; NSMutableArray *stamps, *resolves;
+    id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> ce; id<MTLBlitCommandEncoder> be; id<MTLRenderCommandEncoder> re; NSArray *sets; id lastPipeline; NSMutableArray *stamps, *resolves; MTLRenderPassDescriptor *pass; NSMutableArray *state; BOOL replaying;
 }
 @end
 @implementation WexM4Run
@@ -92,7 +98,7 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
 }
 - (id<MTLRenderCommandEncoder>)renderWith:(MTLRenderPassDescriptor *)pd {
     [self end];
-    re = [cb renderCommandEncoderWithDescriptor:pd]; lastPipeline = nil;
+    re = [cb renderCommandEncoderWithDescriptor:pd]; lastPipeline = nil; pass = pd; if (!replaying) state = [NSMutableArray new];
     LOG("render pass: colour %p depth %p", pd.colorAttachments[0].texture, pd.depthAttachment.texture);
     MTLRenderStages st = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
     for (id<MTLResidencySet> s in sets) for (id<MTLAllocation> a in s.allAllocations) {
@@ -315,6 +321,120 @@ static id<MTLComputePipelineState> groupsKernel(id<MTLDevice> d) {
         if (!p) fprintf(stderr, "wexmetal4: no helper for dispatchThreadsWithIndirectBuffer: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return p;
+}
+
+// ---- tile functions as compute kernels ---------------------------------------------------------------------------------------
+// Handled: a kernel whose imageblock (implicit layout) struct has float or half members tied to colour attachments. The source of
+// the library is rewritten: the kernel becomes a plain function that gets a pixel loaded from and stored to the attachments, and
+// a new kernel of the same name runs it once per pixel. Tile memory the function shares between threads is not handled.
+static NSArray<NSString *> *splitTop(NSString *s) {
+    NSMutableArray *out = [NSMutableArray new]; int depth = 0; NSUInteger start = 0;
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == '<' || c == '(' || c == '[') depth++; else if (c == '>' || c == ')' || c == ']') depth--;
+        else if (c == ',' && depth == 0) { [out addObject:[s substringWithRange:NSMakeRange(start, i - start)]]; start = i + 1; }
+    }
+    [out addObject:[s substringFromIndex:start]];
+    return out;
+}
+static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]; }
+static NSString *tileToCompute(NSString *src, NSString *name, NSMutableArray<NSNumber *> *colors, NSString **err) {
+    NSString *s = [src stringByReplacingOccurrencesOfString:@"threadgroup_imageblock" withString:@"thread"];
+    NSRegularExpression *kr = [NSRegularExpression regularExpressionWithPattern:[NSString stringWithFormat:@"\\bkernel\\s+void\\s+%@\\s*\\(", name] options:0 error:nil];
+    NSTextCheckingResult *m = [kr firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (!m) { *err = @"the tile kernel is not in the library source"; return nil; }
+    NSUInteger head = m.range.location, open = NSMaxRange(m.range) - 1, close = NSNotFound; int depth = 0;
+    for (NSUInteger i = open; i < s.length; i++) { unichar c = [s characterAtIndex:i]; if (c == '(') depth++; else if (c == ')' && --depth == 0) { close = i; break; } }
+    if (close == NSNotFound) { *err = @"unbalanced parameter list"; return nil; }
+    NSArray<NSString *> *parts = splitTop([s substringWithRange:NSMakeRange(open + 1, close - open - 1)]);
+    NSRegularExpression *ibr = [NSRegularExpression regularExpressionWithPattern:@"^\\s*imageblock\\s*<\\s*(\\w+)\\s*,\\s*imageblock_layout_implicit\\s*>\\s*(\\w+)\\s*(\\[\\[.*\\]\\])?\\s*$" options:NSRegularExpressionDotMatchesLineSeparators error:nil];
+    NSString *structName = nil, *ibName = nil; NSMutableArray *plain = [NSMutableArray new], *kernelParams = [NSMutableArray new], *calls = [NSMutableArray new];
+    NSRegularExpression *nr = [NSRegularExpression regularExpressionWithPattern:@"(\\w+)\\s*$" options:0 error:nil];
+    for (NSString *part in parts) {
+        NSTextCheckingResult *im = [ibr firstMatchInString:part options:0 range:NSMakeRange(0, part.length)];
+        if (im) { structName = [part substringWithRange:[im rangeAtIndex:1]]; ibName = [part substringWithRange:[im rangeAtIndex:2]]; [calls addObject:@"wexm4_ib"]; [plain addObject:[NSString stringWithFormat:@"thread wexm4_ib_%@ &%@", structName, ibName]]; continue; }
+        NSRange at = [part rangeOfString:@"[["]; NSString *decl = trim(at.location == NSNotFound ? part : [part substringToIndex:at.location]);
+        NSTextCheckingResult *nm = [nr firstMatchInString:decl options:0 range:NSMakeRange(0, decl.length)];
+        if (!nm) { *err = @"cannot read a parameter"; return nil; }
+        [plain addObject:decl]; [kernelParams addObject:trim(part)]; [calls addObject:[decl substringWithRange:[nm rangeAtIndex:1]]];
+    }
+    if (!structName) { *err = @"the kernel has no imageblock<..., imageblock_layout_implicit> parameter (other tile layouts are not handled)"; return nil; }
+    NSRegularExpression *sr = [NSRegularExpression regularExpressionWithPattern:[NSString stringWithFormat:@"struct\\s+%@\\s*\\{([^}]*)\\}", structName] options:0 error:nil];
+    NSTextCheckingResult *sm = [sr firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (!sm) { *err = @"the imageblock struct is not in the library source"; return nil; }
+    NSString *body = [s substringWithRange:[sm rangeAtIndex:1]];
+    NSRegularExpression *fr = [NSRegularExpression regularExpressionWithPattern:@"(\\w+)\\s+(\\w+)\\s*\\[\\[\\s*color\\(\\s*(\\d+)\\s*\\)[^\\]]*\\]\\]\\s*;" options:0 error:nil];
+    NSMutableString *load = [NSMutableString new], *store = [NSMutableString new], *members = [NSMutableString new], *ctorP = [NSMutableString new], *ctorI = [NSMutableString new], *kparams = [NSMutableString new], *kargs = [NSMutableString new];
+    for (NSTextCheckingResult *f in [fr matchesInString:body options:0 range:NSMakeRange(0, body.length)]) {
+        NSString *type = [body substringWithRange:[f rangeAtIndex:1]], *field = [body substringWithRange:[f rangeAtIndex:2]]; int idx = [[body substringWithRange:[f rangeAtIndex:3]] intValue];
+        BOOL isFloat = [type hasPrefix:@"float"] || [type hasPrefix:@"half"];
+        if (!isFloat) { *err = [NSString stringWithFormat:@"imageblock member type %@ (only float and half are handled)", type]; return nil; }
+        int n = [type hasSuffix:@"4"] ? 4 : [type hasSuffix:@"3"] ? 3 : [type hasSuffix:@"2"] ? 2 : 1;
+        [colors addObject:@(idx)];
+        [members appendFormat:@"  texture2d<float, access::read_write> t%d;\n", idx];
+        [ctorP appendFormat:@"%@texture2d<float, access::read_write> a%d", ctorP.length ? @", " : @"", idx]; [ctorI appendFormat:@"%@t%d(a%d)", ctorI.length ? @", " : @"", idx, idx];
+        [kparams appendFormat:@", texture2d<float, access::read_write> wexm4_c%d [[texture(%d)]]", idx, 16 + idx]; [kargs appendFormat:@"%@wexm4_c%d", kargs.length ? @", " : @"", idx];
+        NSString *comp = n == 1 ? @".x" : n == 2 ? @".xy" : n == 3 ? @".xyz" : @"";
+        [load appendFormat:@"    cur.%@ = %@(t%d.read(at)%@);\n", field, type, idx, comp];
+        NSString *w = n == 1 ? [NSString stringWithFormat:@"float4(float(cur.%@), 0, 0, 0)", field] : n == 2 ? [NSString stringWithFormat:@"float4(float2(cur.%@), 0, 0)", field] : n == 3 ? [NSString stringWithFormat:@"float4(float3(cur.%@), 1)", field] : [NSString stringWithFormat:@"float4(cur.%@)", field];
+        [store appendFormat:@"    t%d.write(%@, at);\n", idx, w];
+    }
+    if (!colors.count) { *err = @"the imageblock struct has no members tied to colour attachments"; return nil; }
+    NSString *ib = [NSString stringWithFormat:
+        @"struct wexm4_ib_%1$@ {\n%2$@  uint2 origin; uint2 at; bool loaded; %1$@ cur;\n"
+        "  wexm4_ib_%1$@(%3$@, uint2 o) : %4$@, origin(o), at(o), loaded(false) {}\n"
+        "  void fetch() thread {\n%5$@  }\n  void put() thread {\n%6$@  }\n"
+        "  thread %1$@ *data(ushort2 c) thread { uint2 q = origin + uint2(c); if (loaded && any(q != at)) put(); if (!loaded || any(q != at)) { at = q; fetch(); loaded = true; } return &cur; }\n"
+        "  void flush() thread { if (loaded) put(); loaded = false; }\n};\n",
+        structName, members, ctorP, ctorI, load, store];
+    // the kernel's other parameters, with the attributes they had; the attachments and the position of the group are added
+    NSMutableString *kp = [NSMutableString new]; for (NSString *k in kernelParams) [kp appendFormat:@"%@%@", kp.length ? @", " : @"", k];
+    NSMutableString *kernel = [NSMutableString stringWithFormat:@"\nkernel void %@(%@%@, uint2 wexm4_tg [[threadgroup_position_in_grid]], constant uint2 &wexm4_ts [[buffer(30)]]) {\n  wexm4_ib_%@ wexm4_ib(%@, wexm4_tg * wexm4_ts);\n  wexm4_user_%@(%@);\n  wexm4_ib.flush();\n}\n",
+        name, kp, kparams, structName, kargs, name, [calls componentsJoinedByString:@", "]];
+    if (!kp.length) [kernel replaceOccurrencesOfString:@"(, " withString:@"(" options:0 range:NSMakeRange(0, kernel.length)];
+    NSMutableString *out = [NSMutableString stringWithString:[s substringToIndex:head]];
+    [out appendString:ib]; [out appendFormat:@"void wexm4_user_%@(%@)", name, [plain componentsJoinedByString:@", "]];
+    [out appendString:[s substringFromIndex:close + 1]]; [out appendString:kernel];
+    return out;
+}
+
+// dispatchThreadsPerTile: end the render pass (the attachments are stored), run the kernel over them, start the pass again
+// loading what is there, and put back what was set (viewport, scissor, states) since the pass began
+static void runTile(WexM4Run *r, WexM4TilePipeline *tp, MTLSize threads, const Bindings *tb) {
+    MTLRenderPassDescriptor *pd = r->pass; NSMutableArray *saved = r->state;
+    if (!pd) return;
+    [r endRender];
+    id<MTLCommandBuffer> cb = r->cb; NSMutableArray<id<MTLTexture>> *work = [NSMutableArray new], *real = [NSMutableArray new];
+    for (NSNumber *n in tp->colors) {
+        id<MTLTexture> x = pd.colorAttachments[n.integerValue].texture;
+        if (!x) { fprintf(stderr, "wexmetal4: tile function wants colour attachment %ld, the pass has none\n", (long)n.integerValue); return; }
+        if (x.sampleCount > 1) { unsupported("tile function over a multisampled attachment"); return; }
+        id<MTLTexture> w = x;
+        if (!(x.usage & MTLTextureUsageShaderWrite) || !(x.usage & MTLTextureUsageShaderRead)) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:x.pixelFormat width:x.width height:x.height mipmapped:NO];
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate; w = [tp->dev newTextureWithDescriptor:d];
+            [[r blit] copyFromTexture:x toTexture:w];
+        }
+        [work addObject:w]; [real addObject:x];
+    }
+    id<MTLComputeCommandEncoder> e = [r compute];
+    [e setComputePipelineState:tp->pso];
+    if (tb) apply(*tb, e);
+    uint32_t size[2] = {(uint32_t)threads.width, (uint32_t)threads.height}; [e setBytes:size length:sizeof size atIndex:30];
+    for (NSUInteger i = 0; i < work.count; i++) [e setTexture:work[i] atIndex:16 + tp->colors[i].integerValue];
+    [e dispatchThreads:MTLSizeMake(real[0].width, real[0].height, 1) threadsPerThreadgroup:threads];
+    [r endCompute];
+    for (NSUInteger i = 0; i < work.count; i++) if (work[i] != real[i]) [[r blit] copyFromTexture:work[i] toTexture:real[i]];
+    [r endBlit];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)work; }];
+    MTLRenderPassDescriptor *again = [pd copy];
+    for (int i = 0; i < 8; i++) if (again.colorAttachments[i].texture) again.colorAttachments[i].loadAction = MTLLoadActionLoad;
+    if (again.depthAttachment.texture) again.depthAttachment.loadAction = MTLLoadActionLoad;
+    if (again.stencilAttachment.texture) again.stencilAttachment.loadAction = MTLLoadActionLoad;
+    r->replaying = YES;
+    [r renderWith:again]; r->pass = pd; r->state = saved;
+    for (Op o in saved) o(r);
+    r->replaying = NO;
 }
 
 @class WexM4Buffer, WexM4Render;
@@ -670,6 +790,7 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 }
 - (id<MTL4CommandBuffer>)commandBuffer { return owner; }
 - (void)op:(Op)o { [owner record:o]; }
+- (void)stateOp:(Op)o { Op c = [o copy]; [self op:^(WexM4Run *r) { c(r); if (!r->replaying) [r->state addObject:c]; }]; }
 - (NSUInteger)tileWidth { return 0; }
 - (NSUInteger)tileHeight { return 0; }
 - (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {}
@@ -688,30 +809,30 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
     for (int i = 0; i < STAGES; i++) if (st & (1u << i)) tables[i] = (WexM4Table *)t;
 }
 - (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)m { unsupported("color attachment map"); }
-- (void)setViewport:(MTLViewport)v { [self op:^(WexM4Run *r) { [r->re setViewport:v]; }]; }
-- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { NSData *d = [NSData dataWithBytes:v length:n * sizeof(MTLViewport)]; [self op:^(WexM4Run *r) { [r->re setViewports:(const MTLViewport *)d.bytes count:n]; }]; }
+- (void)setViewport:(MTLViewport)v { [self stateOp:^(WexM4Run *r) { [r->re setViewport:v]; }]; }
+- (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { NSData *d = [NSData dataWithBytes:v length:n * sizeof(MTLViewport)]; [self stateOp:^(WexM4Run *r) { [r->re setViewports:(const MTLViewport *)d.bytes count:n]; }]; }
 - (void)setVertexAmplificationCount:(NSUInteger)n viewMappings:(const MTLVertexAmplificationViewMapping *)m {
     NSData *d = m ? [NSData dataWithBytes:m length:n * sizeof(MTLVertexAmplificationViewMapping)] : nil;
     [self op:^(WexM4Run *r) { [r->re setVertexAmplificationCount:n viewMappings:(const MTLVertexAmplificationViewMapping *)d.bytes]; }];
 }
-- (void)setCullMode:(MTLCullMode)m { [self op:^(WexM4Run *r) { [r->re setCullMode:m]; }]; }
-- (void)setDepthClipMode:(MTLDepthClipMode)m { [self op:^(WexM4Run *r) { [r->re setDepthClipMode:m]; }]; }
-- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { [self op:^(WexM4Run *r) { [r->re setDepthBias:b slopeScale:s clamp:c]; }]; }
+- (void)setCullMode:(MTLCullMode)m { [self stateOp:^(WexM4Run *r) { [r->re setCullMode:m]; }]; }
+- (void)setDepthClipMode:(MTLDepthClipMode)m { [self stateOp:^(WexM4Run *r) { [r->re setDepthClipMode:m]; }]; }
+- (void)setDepthBias:(float)b slopeScale:(float)s clamp:(float)c { [self stateOp:^(WexM4Run *r) { [r->re setDepthBias:b slopeScale:s clamp:c]; }]; }
 - (void)setDepthTestMinBound:(float)lo maxBound:(float)hi { unsupported("depth bounds test"); }
-- (void)setScissorRect:(MTLScissorRect)v { [self op:^(WexM4Run *r) { [r->re setScissorRect:v]; }]; }
-- (void)setScissorRects:(const MTLScissorRect [])v count:(NSUInteger)n { NSData *d = [NSData dataWithBytes:v length:n * sizeof(MTLScissorRect)]; [self op:^(WexM4Run *r) { [r->re setScissorRects:(const MTLScissorRect *)d.bytes count:n]; }]; }
-- (void)setTriangleFillMode:(MTLTriangleFillMode)m { [self op:^(WexM4Run *r) { [r->re setTriangleFillMode:m]; }]; }
-- (void)setBlendColorRed:(float)red green:(float)g blue:(float)b alpha:(float)a { [self op:^(WexM4Run *r) { [r->re setBlendColorRed:red green:g blue:b alpha:a]; }]; }
-- (void)setDepthStencilState:(id<MTLDepthStencilState>)s { [self op:^(WexM4Run *r) { [r->re setDepthStencilState:s]; }]; }
-- (void)setStencilReferenceValue:(uint32_t)v { [self op:^(WexM4Run *r) { [r->re setStencilReferenceValue:v]; }]; }
-- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { [self op:^(WexM4Run *r) { [r->re setStencilFrontReferenceValue:f backReferenceValue:b]; }]; }
-- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { [self op:^(WexM4Run *r) { [r->re setVisibilityResultMode:m offset:o]; }]; }
+- (void)setScissorRect:(MTLScissorRect)v { [self stateOp:^(WexM4Run *r) { [r->re setScissorRect:v]; }]; }
+- (void)setScissorRects:(const MTLScissorRect [])v count:(NSUInteger)n { NSData *d = [NSData dataWithBytes:v length:n * sizeof(MTLScissorRect)]; [self stateOp:^(WexM4Run *r) { [r->re setScissorRects:(const MTLScissorRect *)d.bytes count:n]; }]; }
+- (void)setTriangleFillMode:(MTLTriangleFillMode)m { [self stateOp:^(WexM4Run *r) { [r->re setTriangleFillMode:m]; }]; }
+- (void)setBlendColorRed:(float)red green:(float)g blue:(float)b alpha:(float)a { [self stateOp:^(WexM4Run *r) { [r->re setBlendColorRed:red green:g blue:b alpha:a]; }]; }
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)s { [self stateOp:^(WexM4Run *r) { [r->re setDepthStencilState:s]; }]; }
+- (void)setStencilReferenceValue:(uint32_t)v { [self stateOp:^(WexM4Run *r) { [r->re setStencilReferenceValue:v]; }]; }
+- (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { [self stateOp:^(WexM4Run *r) { [r->re setStencilFrontReferenceValue:f backReferenceValue:b]; }]; }
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { [self stateOp:^(WexM4Run *r) { [r->re setVisibilityResultMode:m offset:o]; }]; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { [self op:^(WexM4Run *r) { [r->re setColorStoreAction:a atIndex:i]; }]; }
 - (void)setDepthStoreAction:(MTLStoreAction)a { [self op:^(WexM4Run *r) { [r->re setDepthStoreAction:a]; }]; }
 - (void)setStencilStoreAction:(MTLStoreAction)a { [self op:^(WexM4Run *r) { [r->re setStencilStoreAction:a]; }]; }
-- (void)setFrontFacingWinding:(MTLWinding)w { [self op:^(WexM4Run *r) { [r->re setFrontFacingWinding:w]; }]; }
-- (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { [self op:^(WexM4Run *r) { [r->re setObjectThreadgroupMemoryLength:l atIndex:i]; }]; }
-- (void)setThreadgroupMemoryLength:(NSUInteger)l offset:(NSUInteger)o atIndex:(NSUInteger)i { [self op:^(WexM4Run *r) { [r->re setThreadgroupMemoryLength:l offset:o atIndex:i]; }]; }
+- (void)setFrontFacingWinding:(MTLWinding)w { [self stateOp:^(WexM4Run *r) { [r->re setFrontFacingWinding:w]; }]; }
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { [self stateOp:^(WexM4Run *r) { [r->re setObjectThreadgroupMemoryLength:l atIndex:i]; }]; }
+- (void)setThreadgroupMemoryLength:(NSUInteger)l offset:(NSUInteger)o atIndex:(NSUInteger)i { [self stateOp:^(WexM4Run *r) { [r->re setThreadgroupMemoryLength:l offset:o atIndex:i]; }]; }
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g afterStage:(MTLRenderStages)s intoHeap:(id<MTL4CounterHeap>)h atIndex:(NSUInteger)i { [self op:^(WexM4Run *r) { stampOp(r, h, i); }]; }
 
 // what a draw needs, as it is when the call is made: the pipeline for this pass and every stage's table as it stands
@@ -722,6 +843,7 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
     for (int i = 0; i < STAGES; i++) if (tables[i]) { t.b[i] = tables[i]->b; t.has[i] = YES; }
     return ^(WexM4Run *r) {
         id<MTLRenderCommandEncoder> e = r->re;
+        if ([p isKindOfClass:[WexM4TilePipeline class]]) return;
         id<MTLRenderPipelineState> real = [p isKindOfClass:[WexM4Pipeline class]] ? [(WexM4Pipeline *)p forDepth:df stencil:sf] : p;
         if (r->lastPipeline != real) { [e setRenderPipelineState:real]; r->lastPipeline = real; }
         for (int i = 0; i < STAGES; i++) if (t.has[i]) applyStage(t.b[i], e, i);
@@ -762,7 +884,12 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
     if (!b) { unsupported("indirect mesh draw from an address no buffer holds"); return; }
     [self add:^(id<MTLRenderCommandEncoder> e) { [e drawMeshThreadgroupsWithIndirectBuffer:b indirectBufferOffset:off threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m]; }];
 }
-- (void)dispatchThreadsPerTile:(MTLSize)t { [self add:^(id<MTLRenderCommandEncoder> e) { [e dispatchThreadsPerTile:t]; }]; }
+- (void)dispatchThreadsPerTile:(MTLSize)t {
+    id p = pipeline;
+    if (![p isKindOfClass:[WexM4TilePipeline class]]) { [self add:^(id<MTLRenderCommandEncoder> e) { [e dispatchThreadsPerTile:t]; }]; return; }
+    Bindings tb; BOOL has = tables[TILE] != nil; if (has) tb = tables[TILE]->b;
+    [self op:^(WexM4Run *r) { runTile(r, p, t, has ? &tb : NULL); }];
+}
 @end
 static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass) { LOG("renderCommandEncoder"); return [[WexM4Render alloc] initOn:buffer pass:pass]; }
 
@@ -844,6 +971,19 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
 - (id<MTLLibrary>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)d error:(NSError **)e {
     if (!d.source) { if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:4 userInfo:@{NSLocalizedDescriptionKey: @"library descriptor without source"}]; return nil; }
     id<MTLLibrary> l = [dev newLibraryWithSource:d.source options:d.options error:e];
+    NSMutableDictionary *tiles = nil;
+    // this device's compiler has no imageblocks: tile kernels are made into compute kernels (see tileToCompute) and the rest compiles as it was
+    if (!l && [d.source containsString:@"imageblock"]) {
+        NSString *text = d.source; tiles = [NSMutableDictionary new];
+        NSRegularExpression *kr = [NSRegularExpression regularExpressionWithPattern:@"\\bkernel\\s+void\\s+(\\w+)\\s*\\(" options:0 error:nil];
+        for (NSTextCheckingResult *m in [kr matchesInString:d.source options:0 range:NSMakeRange(0, d.source.length)]) {
+            NSString *kname = [d.source substringWithRange:[m rangeAtIndex:1]]; NSMutableArray *cols = [NSMutableArray new]; NSString *why = nil;
+            NSString *out = tileToCompute(text, kname, cols, &why);
+            if (out) { text = out; tiles[kname] = cols; } else if (![why hasPrefix:@"the kernel has no imageblock"]) LOG("tile kernel %s not translated: %s", kname.UTF8String, why.UTF8String);
+        }
+        if (tiles.count) { NSError *e2 = nil; l = [dev newLibraryWithSource:text options:d.options error:&e2]; if (l) { if (e) *e = nil; LOG("library with %lu tile kernel(s) made as compute kernels", (unsigned long)tiles.count); } else if (e) *e = e2; }
+    }
+    if (l) objc_setAssociatedObject(l, "wexsrc", @{@"src": d.source, @"tiles": tiles ?: @{}}, OBJC_ASSOCIATION_RETAIN);
     return l;
 }
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)l error:(NSError **)e { return [dev newDynamicLibrary:l error:e]; }
@@ -867,15 +1007,17 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
     if ([d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) { MTL4RenderPipelineDescriptor *c = [(MTL4RenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return renderPipeline(device, c, dp, st, er); }; }
     else if ([d isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) { MTL4MeshRenderPipelineDescriptor *c = [(MTL4MeshRenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return meshPipeline(device, c, dp, st, er); }; }
     else if ([d isKindOfClass:[MTL4TileRenderPipelineDescriptor class]]) {
-        MTL4TileRenderPipelineDescriptor *t = (id)d; MTLTileRenderPipelineDescriptor *p = [MTLTileRenderPipelineDescriptor new];
-        id<MTLFunction> f = function(t.tileFunctionDescriptor, e);
-        if (!f) return nil;
-        p.tileFunction = f; p.rasterSampleCount = t.rasterSampleCount ?: 1; p.threadgroupSizeMatchesTileSize = t.threadgroupSizeMatchesTileSize;
-        if (t.maxTotalThreadsPerThreadgroup) p.maxTotalThreadsPerThreadgroup = t.maxTotalThreadsPerThreadgroup;
-        for (int i = 0; i < 8; i++) p.colorAttachments[i].pixelFormat = t.colorAttachments[i].pixelFormat;
-        if (t.label) p.label = t.label;
-        id<MTLRenderPipelineState> made = [dev newRenderPipelineStateWithTileDescriptor:p options:MTLPipelineOptionNone reflection:nil error:e];
-        LOG("tile pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
+        MTL4TileRenderPipelineDescriptor *t = (id)d;
+        if (![t.tileFunctionDescriptor isKindOfClass:[MTL4LibraryFunctionDescriptor class]]) { if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:8 userInfo:@{NSLocalizedDescriptionKey: @"tile function: only plain library functions are handled"}]; return nil; }
+        MTL4LibraryFunctionDescriptor *lf = (id)t.tileFunctionDescriptor; NSDictionary *info = lf.library ? objc_getAssociatedObject(lf.library, "wexsrc") : nil;
+        if (!info) { if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:9 userInfo:@{NSLocalizedDescriptionKey: @"tile function: the library was not made from source by this compiler"}]; return nil; }
+        NSArray *colors = info[@"tiles"][lf.name];
+        if (!colors) { if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:10 userInfo:@{NSLocalizedDescriptionKey: @"tile function: not an imageblock kernel this emulation could translate (see the log)"}]; return nil; }
+        id<MTLFunction> cf = [lf.library newFunctionWithName:lf.name];
+        id<MTLComputePipelineState> cp = cf ? [dev newComputePipelineStateWithFunction:cf error:e] : nil;
+        if (!cp) { LOG("tile pipeline FAILED: compute build"); return nil; }
+        WexM4TilePipeline *made = [WexM4TilePipeline new]; made->pso = cp; made->colors = colors; made->dev = dev; made.label = t.label;
+        LOG("tile pipeline built as a compute kernel over %lu attachment(s)", (unsigned long)colors.count); return made;
     }
     else { unsupported("this kind of render pipeline"); if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:5 userInfo:@{NSLocalizedDescriptionKey: @"this kind of render pipeline is not emulated"}]; return nil; }
     id made = [[WexM4Pipeline alloc] initWith:b error:e]; LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;

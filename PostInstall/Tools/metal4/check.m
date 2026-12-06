@@ -320,17 +320,36 @@ static int meshResidency(void) {   // the mesh case again with a residency set o
     [rs addAllocation:x]; [rs commit]; [queue addResidencySet:rs];
     int r = meshCase(); [queue removeResidencySet:rs]; return r;
 }
-static int tileCase(void) {   // a tile pipeline is made (and not run): the device may have no tile shaders
-    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void tilek(device float *o [[buffer(0)]], ushort2 t [[thread_position_in_threadgroup]]) { o[t.x] = 1; }\n";
+static int tileWith(MTLTextureUsage usage) {   // a tile function between two draws of one pass: it swaps red and green; a scissor set before it still holds after
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Px { half4 c [[color(0)]]; };\n"
+        "kernel void tilek(imageblock<Px, imageblock_layout_implicit> blk, ushort2 tid [[thread_position_in_threadgroup]]) { threadgroup_imageblock Px *p = blk.data(tid); p->c = half4(p->c.g, p->c.r, p->c.b, p->c.a); }\n";
     MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; NSError *e = nil; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
     if (!l) { printf("tile library: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
     MTL4TileRenderPipelineDescriptor *d = [MTL4TileRenderPipelineDescriptor new];
     MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"tilek"; d.tileFunctionDescriptor = f;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.threadgroupSizeMatchesTileSize = YES;
-    id p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
-    if (!p) { printf("tile pipeline: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
-    return -1;
+    id<MTLRenderPipelineState> tile = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!tile) { printf("tile pipeline: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, usage);
+    id<MTLBuffer> c1 = vec4(1, 0.5, 0.25), c2 = vec4(0, 1, 0);
+    id<MTL4ArgumentTable> t1 = table(), t2 = table(); [t1 setAddress:c1.gpuAddress atIndex:0]; [t2 setAddress:c2.gpuAddress atIndex:0];
+    id<MTLRenderPipelineState> draw = rpso(@"vfull");
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [en setRenderPipelineState:draw]; [en setArgumentTable:t1 atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en setScissorRect:(MTLScissorRect){0, 0, 32, 32}];
+    [en setRenderPipelineState:tile]; [en dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [en setRenderPipelineState:draw]; [en setArgumentTable:t2 atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    return pixels(t, ^int(int x, int y, const uint8_t *p) {
+        if (x < 32 && y < 32) return p[0] == 0 && p[1] == 255 && p[2] == 0;
+        return abs(p[0] - 128) <= 1 && p[1] == 255 && abs(p[2] - 64) <= 1;
+    });
 }
+static int tileCase(void) { return tileWith(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite); }
+static int tileShadow(void) { return tileWith(MTLTextureUsageRenderTarget); }   // the attachment cannot be written by a shader: a copy is worked on
 static int archiveCase(void) {
     int bad = 0; NSError *e = nil;
     CHECK([dev newArchiveWithURL:[NSURL fileURLWithPath:@"/nonexistent/none.mtlpsa"] error:&e] == nil);
@@ -396,7 +415,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     struct { const char *name; int (*fn)(void); } cases[] = {{"add", addCase}, {"copyfill", copyFill}, {"texture", textureCase}, {"sampler", samplerCase}, {"ordered", ordered},
         {"indirect", indirect}, {"residency", residency}, {"feedback", feedback},
         {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase},
-        {"threads", threadsCase}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer}};
+        {"threads", threadsCase}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

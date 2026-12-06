@@ -2,6 +2,8 @@
 //   DYLD_INSERT_LIBRARIES=rtshim.dylib program
 // Reports supportsRaytracing, relinks the program's ray tracing libraries with link.py and lets Apple's BVH builder
 // create its pipelines. Does not reach programs protected against library insertion or sandboxed ones.
+#include <dlfcn.h>
+#include <unistd.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
 #import <zlib.h>
@@ -357,6 +359,21 @@ static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib, NSError **error) {
 #ifdef WEXDRIVER
 void wexMeshInstall(Class c);                              // meshdraw.m
 #endif
+// On request only: WEXRT_METAL3 in the environment (0 turns it off), or else, for a driver copy, the file WexRT.metal3
+// next to the copy's directory, which installing another copy leaves in place. A process that may not look there goes without.
+static BOOL metal3Wanted(void) {
+    const char *env = getenv("WEXRT_METAL3");
+    if (env) return strcmp(env, "0") != 0;
+#ifdef WEXDRIVER
+    Dl_info self;
+    if (!dladdr((const void *)metal3Wanted, &self) || !self.dli_fname) return NO;
+    NSString *dir = @(self.dli_fname);
+    for (int i = 0; i < 5; i++) dir = dir.stringByDeletingLastPathComponent;     // WexRT/<bundle>/Contents/MacOS/impostor.dylib
+    return access([dir stringByAppendingPathComponent:@"WexRT.metal3"].fileSystemRepresentation, F_OK) == 0;
+#else
+    return NO;
+#endif
+}
 static void install(Class c) {
     allowBuilderPipelinesOn(c);
     allowDescriptorLimitOn(c);
@@ -370,9 +387,9 @@ static void install(Class c) {
     for (NSString *name in @[@"supportsInt64", @"supportsPullModelInterpolation", @"supportsAtomicFloat",
                              @"supportsRenderDynamicLibraries"])      // metal3/features.sh
         replace(c, NSSelectorFromString(name), ^BOOL(id self) { return YES; });
-    // The Metal 3 family only on request (WEXRT_METAL3=1): parts of it are emulated with limits, parts are missing
-    // (sparse textures, function tables in argument buffers), and a program asking for the family expects all of it.
-    if (getenv("WEXRT_METAL3")) {
+    // The Metal 3 family only on request (metal3Wanted): parts of it are emulated with limits, parts are missing
+    // (sparse textures, barycentric coordinates), and a program asking for the family expects all of it.
+    if (metal3Wanted()) {
         SEL family = @selector(supportsFamily:);
         __block IMP ofamily = replace(c, family, ^BOOL(id self, NSInteger f) { return f == 5001 || ((BOOL (*)(id, SEL, NSInteger))ofamily)(self, family, f); });
         replace(c, @selector(supportsFunctionPointers), ^BOOL(id self) { return YES; });        // rt/argtab.sh, rec.sh, vis.sh

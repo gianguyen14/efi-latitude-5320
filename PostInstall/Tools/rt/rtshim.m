@@ -358,6 +358,7 @@ static id<MTLLibrary> relinked(id device, id<MTLLibrary> lib, NSError **error) {
 }
 #ifdef WEXDRIVER
 void wexMeshInstall(Class c);                              // meshdraw.m
+void wexMetal4Install(Class c);                            // metal4.mm
 #endif
 // On request only: WEXRT_METAL3 in the environment (0 turns it off), or else, for a driver copy, the file WexRT.metal3
 // next to the copy's directory, which installing another copy leaves in place. A process that may not look there goes without.
@@ -448,6 +449,7 @@ __attribute__((constructor)) static void start(void) { @autoreleasepool {
     if (!c) { fprintf(stderr, "wexrt: no MTLIGAccelDevice, ray tracing left off\n"); return; }
     install(c);
     wexMeshInstall(c);
+    wexMetal4Install(c);
     if (getenv("RTVERBOSE")) fprintf(stderr, "wexrt: ray tracing added to %s\n", class_getImageName(c));
 }}
 #else

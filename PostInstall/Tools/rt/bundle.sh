@@ -20,7 +20,8 @@ codesign -f -s - "$macos/impostor_xe.dylib" || exit 1
 clang++ -std=c++17 -fobjc-arc -O2 -I "$tmp" -I "$here" -c "$here/wexlink.mm" -o "$tmp/wexlink.o" || exit 1
 clang -fobjc-arc -O2 -DWEXNATIVE -DWEXDRIVER -I "$here" -c "$here/rtshim.m" -o "$tmp/rtshim.o" || exit 1
 clang -fobjc-arc -O2 -Wall -c "$here/meshdraw.m" -o "$tmp/meshdraw.o" || exit 1
-clang++ -dynamiclib -install_name @loader_path/impostor.dylib -framework Metal -framework Foundation -lz "$tmp/rtshim.o" "$tmp/wexlink.o" "$tmp/meshdraw.o" \
+clang++ -std=c++17 -fobjc-arc -O2 -Wno-protocol -Wno-incomplete-implementation -Wno-property-attribute-mismatch -Wno-objc-protocol-property-synthesis -DWEXDRIVER -c "$here/metal4.mm" -o "$tmp/metal4.o" || exit 1
+clang++ -dynamiclib -install_name @loader_path/impostor.dylib -framework Metal -framework Foundation -lz "$tmp/rtshim.o" "$tmp/wexlink.o" "$tmp/meshdraw.o" "$tmp/metal4.o" \
     -Wl,-reexport_library,"$macos/impostor_xe.dylib" -o "$macos/impostor.dylib" || exit 1
 codesign -f -s - "$macos/impostor.dylib" || exit 1
 cmp "$src/Contents/MacOS/AppleIntelTGLGraphicsMTLDriver" "$macos/AppleIntelTGLGraphicsMTLDriver" || { echo "STOP: main executable changed"; exit 1; }

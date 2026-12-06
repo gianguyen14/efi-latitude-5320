@@ -1,18 +1,18 @@
 # Graph Report - efi-latitude-5320  (2026-12-06)
 
 ## Corpus Check
-- 199 files · ~132,266 words
+- 199 files · ~133,448 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 178 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
 - WARNING: 178 of 380 files seen (47%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
 
 ## Summary
-- 1380 nodes · 2334 edges · 156 communities (74 shown, 82 thin omitted)
+- 1382 nodes · 2347 edges · 151 communities (70 shown, 81 thin omitted)
 - Extraction: 97% EXTRACTED · 3% INFERRED · 0% AMBIGUOUS · INFERRED: 61 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `85953ec9`
+- Built from commit: `40888480`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -111,7 +111,7 @@
 - regprobe.c
 - after.sh
 - builtins_ref.h
-- hang_repro.swift
+- csb_decode.py
 - mesh/run.sh
 - av1dec.c
 - ca.sh
@@ -119,7 +119,6 @@
 - driver.sh
 - argtab.sh
 - flags.sh
-- plistlib
 - sign.sh
 - stdio
 - gpu_all.sh
@@ -134,9 +133,8 @@
 - raplprobe.py
 - gencmds.py
 - prepare.sh
-- hang_kill.swift
 - vtencode_verify.swift
-- Metal
+- hang_kill.swift
 - smcsensors.c
 - CoreVideo
 - String
@@ -151,13 +149,10 @@
 - WexM4Buffer
 - WexM4Queue
 - WexM4Residency
-- quadcheck.swift
 - WexM4Heap
 - NSObject
 - WexM4Table
-- add_to_config.py
-- timed
-- WexM4Task
+- NSObject
 - metal4/app.sh
 - metal4/run.sh
 
@@ -169,9 +164,9 @@
 5. `-op` - 52 edges
 6. `WexMeshEncoder` - 32 edges
 7. `WexM4Compiler` - 28 edges
-8. `-endBlit` - 22 edges
-9. `WexM4Queue` - 21 edges
-10. `-blit` - 20 edges
+8. `-endBlit` - 24 edges
+9. `-blit` - 22 edges
+10. `WexM4Queue` - 21 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `ForbiddenItlwm 0.5.4-beta.2` --semantically_similar_to--> `AirDrop via ForbiddenItlwm AWDL`  [INFERRED] [semantically similar]
@@ -196,7 +191,7 @@
 - **GPU reset storm fix set** — handoff_context_wexnoposh, handoff_context_wexleakfix, handoff_context_wexteardownfix, handoff_context_wexnoccs [EXTRACTED 0.85]
 - **XMM 7360 modem probe/decode tools** — postinstall_tools_xmm_xmm_decode, postinstall_tools_xmm_xmm_psi, postinstall_tools_xmm_xmm_regs, postinstall_tools_xmm_xmm_reset [EXTRACTED 0.85]
 
-## Communities (156 total, 82 thin omitted)
+## Communities (151 total, 81 thin omitted)
 
 ### Community 0 - "av1hdr.c"
 Cohesion: 0.19
@@ -207,7 +202,7 @@ Cohesion: 0.15
 Nodes (13): App Store GPU hang (VTDecoder fixed batch 0x402db000), EFI repository (efi-latitude-5320), Bounded engine reset (-wexnoreset toggles), Dell Latitude 5320 (i5-1145G7, Iris Xe), WhateverXe fork repository, WhateverXe.kext, WhateverXe-Graphics payload (0.4.4), XHCI-unsupported.kext (must stay enabled) (+5 more)
 
 ### Community 2 - "WexTable"
-Cohesion: 0.08
+Cohesion: 0.09
 Nodes (10): WexHandle, WexTable, -gpuResourceID, -putat, -setBufferoffsetatIndex, -setBuffersoffsetswithRange, -setFunctionatIndex, -setFunctionswithRange (+2 more)
 
 ### Community 3 - "query.metal"
@@ -219,16 +214,16 @@ Cohesion: 0.18
 Nodes (6): AppleIntelTGLGraphicsVADriver crash with 420v scaling, MachO, buffer(), fill(), mean(), vaLoaded()
 
 ### Community 5 - "CPU Power Limit (PL1/ECDPTF)"
-Cohesion: 0.11
-Nodes (13): cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, add(), check(), deco(), freq_bin() (+5 more)
+Cohesion: 0.09
+Nodes (18): config.plist (ACPI/Add), cpuclock.c, efi_selftest.py, config.plist, S0ixStandby, Dell EC DPTF client (ECDV.DPST), SSDT-ECDPTF.dsl, SSDT-PL1.dsl (+10 more)
 
 ### Community 7 - "Recommended BIOS settings"
 Cohesion: 0.18
 Nodes (11): BIOS defaults restore procedure, Fastboot = Thorough, SATA/NVMe Operation = AHCI/NVMe, Secure Boot Disabled, VT-d Enabled, SK hynix BC711 NVMe, PC711Probe.kext, macOS Tahoe 26.7.1 (+3 more)
 
 ### Community 8 - "subprocess"
-Cohesion: 0.15
-Nodes (12): WEXXmmProbe property, WEXXmmPsi property, xmm_regs.py, WEXXmmReset property, reference(), decode(), registers(), main() (+4 more)
+Cohesion: 0.12
+Nodes (10): WEXXmmProbe property, WEXXmmPsi property, xmm_regs.py, WEXXmmReset property, reference(), main(), main(), main() (+2 more)
 
 ### Community 9 - "mtlleak_check.swift"
 Cohesion: 0.14
@@ -268,7 +263,7 @@ Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 55 - "-stateOp"
 Cohesion: 0.06
-Nodes (109): WexM4Encoder, -barrierAfterEncoderStagesbeforeEncoderStagesvisibilityOptions, -barrierAfterQueueStagesbeforeStagesvisibilityOptions, -barrierAfterStagesbeforeQueueStagesvisibilityOptions, -buildAccelerationStructuredescriptorscratchBuffer, -copyAccelerationStructuretoAccelerationStructure, -copyAndCompactAccelerationStructuretoAccelerationStructure, -copyFromBuffersourceOffsetsourceBytesPerRowsourceBytesPerImagesourceSizetoTexturedestinationSlicedestinationLeveldestinationOrigin (+101 more)
+Nodes (114): -popDebugGroup, -pushDebugGroup, -record, -resolveCounterHeapwithRangeintoBufferwaitFenceupdateFence, WexM4Encoder, -barrierAfterEncoderStagesbeforeEncoderStagesvisibilityOptions, -barrierAfterQueueStagesbeforeStagesvisibilityOptions, -barrierAfterStagesbeforeQueueStagesvisibilityOptions (+106 more)
 
 ### Community 58 - "all.metal"
 Cohesion: 0.10
@@ -303,7 +298,7 @@ Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 69 - "struct"
-Cohesion: 0.21
+Cohesion: 0.18
 Nodes (10): freezewatch.sh, line(), sample(), captures(), decode(), history(), is_history(), main() (+2 more)
 
 ### Community 70 - "primgeo.metal"
@@ -311,12 +306,16 @@ Cohesion: 0.15
 Nodes (9): Hit, inst, pad, prim, t, k(), Ray, d (+1 more)
 
 ### Community 73 - "pack.metal"
-Cohesion: 0.05
-Nodes (48): half(), Args, bias, first, in, more, flip(), k() (+40 more)
+Cohesion: 0.06
+Nodes (47): Args, bias, first, in, more, flip(), k(), Op (+39 more)
 
 ### Community 79 - "WexMeshEncoder"
 Cohesion: 0.08
 Nodes (32): WexMeshDraw, WexMeshEncoder, -byteslengthrendervertexIndex, -conformsToProtocol, -device, -drawMeshThreadgroupsthreadsPerObjectThreadgroupthreadsPerMeshThreadgroup, -drawMeshThreadgroupsWithIndirectBufferindirectBufferOffsetthreadsPerObjectThreadgroupthreadsPerMeshThreadgroup, -drawMeshThreadsthreadsPerObjectThreadgroupthreadsPerMeshThreadgroup (+24 more)
+
+### Community 82 - "sys"
+Cohesion: 0.12
+Nodes (5): OpenCore config.plist, sleep_power_test.py, battery(), main(), s0ix()
 
 ### Community 83 - "EFI folder structure"
 Cohesion: 0.18
@@ -351,12 +350,8 @@ Cohesion: 0.83
 Nodes (3): load(), say(), after.sh script
 
 ### Community 97 - "builtins_ref.h"
-Cohesion: 0.19
-Nodes (9): main(), want(), ref_from_rgb9e5(), ref_from_small(), ref_input(), ref_rg11b10(), ref_rgb9e5(), ref_small() (+1 more)
-
-### Community 98 - "hang_repro.swift"
-Cohesion: 0.39
-Nodes (6): churnLoad(), finish(), presentLoad(), running(), smallLoad(), temperature()
+Cohesion: 0.18
+Nodes (10): half(), main(), want(), ref_from_rgb9e5(), ref_from_small(), ref_input(), ref_rg11b10(), ref_rgb9e5() (+2 more)
 
 ### Community 100 - "av1dec.c"
 Cohesion: 0.07
@@ -369,10 +364,6 @@ Nodes (3): key(), request(), ca.sh script
 ### Community 103 - "driver.sh"
 Cohesion: 0.83
 Nodes (3): lv(), driver.sh script, swap_back()
-
-### Community 111 - "plistlib"
-Cohesion: 0.23
-Nodes (4): sleep_power_test.py, battery(), main(), s0ix()
 
 ### Community 119 - "cpuclock.c"
 Cohesion: 0.12
@@ -406,17 +397,13 @@ Nodes (8): bits(), decode(), ec(), ecline(), main(), read_blob(), row(), val()
 Cohesion: 0.47
 Nodes (3): clean(), fields(), load()
 
-### Community 129 - "hang_kill.swift"
-Cohesion: 0.18
-Nodes (6): AppKit, AVFoundation, spawn(), temperature(), pct(), QuartzCore
-
 ### Community 130 - "vtencode_verify.swift"
 Cohesion: 0.57
 Nodes (4): expectedLuma(), fill(), gradient(), measure()
 
-### Community 131 - "Metal"
-Cohesion: 0.16
-Nodes (4): Foundation, Metal, pct(), run()
+### Community 131 - "hang_kill.swift"
+Cohesion: 0.05
+Nodes (21): AppKit, AVFoundation, Foundation, Metal, timed(), pct(), run(), decodeOnce() (+13 more)
 
 ### Community 132 - "smcsensors.c"
 Cohesion: 0.43
@@ -427,12 +414,12 @@ Cohesion: 0.33
 Nodes (4): CoreGraphics, CoreVideo, ms(), pct()
 
 ### Community 134 - "String"
-Cohesion: 0.21
-Nodes (5): log(), reportNames(), stop(), victim(), stop()
+Cohesion: 0.15
+Nodes (3): log(), stop(), victim()
 
 ### Community 135 - "tables.py"
-Cohesion: 0.09
-Nodes (16): as_buffers(), emulate(), call(), emulate_visible(), call(), fits_call(), function_id(), one_copy_of_each_constant() (+8 more)
+Cohesion: 0.15
+Nodes (15): as_buffers(), emulate(), call(), emulate_visible(), call(), fits_call(), function_id(), one_copy_of_each_constant() (+7 more)
 
 ### Community 136 - "searched"
 Cohesion: 0.21
@@ -443,56 +430,48 @@ Cohesion: 0.25
 Nodes (7): Way, based, compute, draws, drawsMath, full, instanced
 
 ### Community 139 - "WexM4Compiler"
-Cohesion: 0.16
-Nodes (23): WexM4Compiler, -device, -finished, -initOndescriptor, -label, -newBinaryFunctionWithDescriptorcompilerTaskOptionscompletionHandler, -newBinaryFunctionWithDescriptorcompilerTaskOptionserror, -newComputePipelineStateWithDescriptorcompilerTaskOptionscompletionHandler (+15 more)
+Cohesion: 0.14
+Nodes (26): WexM4Compiler, -device, -finished, -initOndescriptor, -label, -newBinaryFunctionWithDescriptorcompilerTaskOptionscompletionHandler, -newBinaryFunctionWithDescriptorcompilerTaskOptionserror, -newComputePipelineStateWithDescriptorcompilerTaskOptionscompletionHandler (+18 more)
 
 ### Community 140 - "WexM4Archive"
-Cohesion: 0.18
-Nodes (8): WexM4Archive, -newBinaryFunctionWithDescriptorerror, -newComputePipelineStateWithDescriptordynamicLinkingDescriptorerror, -newComputePipelineStateWithDescriptorerror, -newRenderPipelineStateWithDescriptordynamicLinkingDescriptorerror, -newRenderPipelineStateWithDescriptorerror, WexM4TilePipeline, -device
+Cohesion: 0.29
+Nodes (6): WexM4Archive, -newBinaryFunctionWithDescriptorerror, -newComputePipelineStateWithDescriptordynamicLinkingDescriptorerror, -newComputePipelineStateWithDescriptorerror, -newRenderPipelineStateWithDescriptordynamicLinkingDescriptorerror, -newRenderPipelineStateWithDescriptorerror
 
 ### Community 141 - "Iris Xe Tiger Lake graphics patch"
 Cohesion: 0.40
 Nodes (5): AppleIntelTGLCompat, Iris Xe Tiger Lake graphics patch, Graphics boot-args, WhateverXe v0.6.1 tailored, wrapTGLRecovery
 
 ### Community 142 - "-newRenderPipelineStateWithDescriptorcompilerTaskOptionserror"
-Cohesion: 0.24
-Nodes (10): -newRenderPipelineStateBySpecializationWithDescriptorpipelineerror, -newRenderPipelineStateWithDescriptorcompilerTaskOptionserror, -newRenderPipelineStateWithDescriptordynamicLinkingDescriptorcompilerTaskOptionserror, WexM4Pipeline, -forDepthstencil, -forwardingTargetForSelector, -initWitherror, -respondsToSelector (+2 more)
+Cohesion: 0.18
+Nodes (10): pipeline(), WexM4Pipeline, -forDepthstencil, -forwardingTargetForSelector, -initWitherror, -respondsToSelector, -draw, -setRenderPipelineState (+2 more)
 
 ### Community 143 - "WexM4Buffer"
-Cohesion: 0.21
-Nodes (14): WexM4Buffer, -beginCommandBufferWithAllocator, -beginCommandBufferWithAllocatoroptions, -device, -machineLearningCommandEncoder, -popDebugGroup, -pushDebugGroup, -record (+6 more)
+Cohesion: 0.15
+Nodes (16): -initOn, WexM4Buffer, -beginCommandBufferWithAllocator, -beginCommandBufferWithAllocatoroptions, -computeCommandEncoder, -device, -initOn, -machineLearningCommandEncoder (+8 more)
 
 ### Community 144 - "WexM4Queue"
-Cohesion: 0.15
-Nodes (23): -endCommandBuffer, -commandBuffer, WexM4Queue, -addResidencySet, -addResidencySetscount, -commitcount, -commitcountoptions, -copyBufferMappingsFromBuffertoBufferoperationscount (+15 more)
+Cohesion: 0.14
+Nodes (26): -endCommandBuffer, -commandBuffer, -resolveCounterRange, WexM4Queue, -addResidencySet, -addResidencySetscount, -commitcount, -commitcountoptions (+18 more)
 
 ### Community 145 - "WexM4Residency"
 Cohesion: 0.16
 Nodes (13): WexM4Residency, -addAllocation, -addAllocationscount, -allAllocations, -allocatedSize, -allocationCount, -containsAllocation, -device (+5 more)
 
-### Community 146 - "quadcheck.swift"
-Cohesion: 0.25
-Nodes (3): decodeOnce(), pipeline(), texture()
-
 ### Community 147 - "WexM4Heap"
-Cohesion: 0.18
-Nodes (12): -initOn, -computeCommandEncoder, -initOn, -initOn, WexM4Heap, -count, -dealloc, -initWith (+4 more)
+Cohesion: 0.47
+Nodes (5): WexM4Heap, -count, -initWith, -invalidateCounterRange, -type
 
 ### Community 148 - "NSObject"
-Cohesion: 0.13
-Nodes (12): NSObject, -initWithLibrarybinaryDatadeviceerror, WexM4Allocator, -allocatedSize, -device, -initOnlabel, -label, -reset (+4 more)
+Cohesion: 0.14
+Nodes (10): WexM4Allocator, -allocatedSize, -device, -initOnlabel, -label, -reset, WexM4Feedback, -error (+2 more)
 
 ### Community 149 - "WexM4Table"
 Cohesion: 0.24
 Nodes (9): WexM4Table, -device, -initOndescriptor, -label, -setAddressatIndex, -setAddressattributeStrideatIndex, -setResourceatBufferIndex, -setSamplerStateatIndex (+1 more)
 
-### Community 150 - "add_to_config.py"
-Cohesion: 0.29
-Nodes (5): config.plist (ACPI/Add), Dell EC DPTF client (ECDV.DPST), SSDT-ECDPTF.dsl, SSDT-PL1.dsl, PACKAGE_RAPL_LIMIT (MCHBAR+0x59A0)
-
-### Community 155 - "WexM4Task"
-Cohesion: 0.40
-Nodes (4): WexM4Task, -compiler, -status, -waitUntilCompleted
+### Community 155 - "NSObject"
+Cohesion: 0.20
+Nodes (6): NSObject, -initWithLibrarybinaryDatadeviceerror, WexM4Task, -compiler, -status, WexFunction
 
 ## Ambiguous Edges - Review These
 - `xmm_psi.py` → `psi_extract.py`  [AMBIGUOUS]
@@ -505,21 +484,23 @@ Nodes (4): WexM4Task, -compiler, -status, -waitUntilCompleted
   README.md · relation: conceptually_related_to
 
 ## Knowledge Gaps
-- **239 isolated node(s):** `-device`, `-compiler`, `-status`, `-error`, `-GPUStartTime` (+234 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 553 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **82 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **238 isolated node(s):** `-device`, `-compiler`, `-status`, `-error`, `-GPUStartTime` (+233 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 552 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **81 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `half()` connect `pack.metal` to `builtins_ref.h`?**
-  _High betweenness centrality (0.212) - this node is a cross-community bridge._
+- **Why does `half()` connect `builtins_ref.h` to `pack.metal`?**
+  _High betweenness centrality (0.202) - this node is a cross-community bridge._
 - **What connects `-device`, `-compiler`, `-status` to the rest of the system?**
-  _239 weakly-connected nodes found - possible documentation gaps or missing edges._
+  _238 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `WexTable` be split into smaller, more focused modules?**
-  _Cohesion score 0.08172043010752689 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.08994708994708994 - nodes in this community are weakly interconnected._
+- **Why does `-wexnohwdecode` connect `Boot-args table` to `WhateverXe.kext`, `check`, `vtencode_check.swift`?**
+  _High betweenness centrality (0.111) - this node is a cross-community bridge._
 - **Should `CPU Power Limit (PL1/ECDPTF)` be split into smaller, more focused modules?**
-  _Cohesion score 0.10666666666666667 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.09259259259259259 - nodes in this community are weakly interconnected._
 
 ### Low-confidence Hints
 _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
@@ -527,6 +508,4 @@ _AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
 - **What is the exact relationship between `xmm_psi.py` and `psi_extract.py`?**
   _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._
 - **What is the exact relationship between `PerfLimitProbe (rolled back)` and `CPU PL1 power throttle`?**
-  _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._
-- **What is the exact relationship between `Display Sleep workaround (pmset)` and `Deep Idle sleep (S0ixStandby)`?**
   _Edge tagged AMBIGUOUS (relation: conceptually_related_to) - confidence is low._

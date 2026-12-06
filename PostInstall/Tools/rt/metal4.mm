@@ -3,8 +3,9 @@
 // the application asks for, commit replays it into an ordinary command buffer of an ordinary queue.
 // Stage A (this file): queue, allocator, command buffer, compute encoder (dispatch, copies, fills, fences), argument
 // table, compiler (libraries, compute pipelines), residency sets, events, drawables, commit feedback.
-// Added later: indirect threads (group counts worked out by a small kernel; group size read from the buffer when the CPU can see
-// it), counter heaps (times between the command buffer's GPU start and end, in recording order), acceleration structure build,
+// Added later: indirect threads (the work so far is finished, the sizes are read and the dispatch is exact; one extra command buffer),
+// counter heaps (real GPU timestamps through counter sample buffers; between the command buffer's start and end where the device
+// cannot sample), acceleration structure build,
 // refit, copy and compact (Metal 3 descriptors; instances are rewritten from ids to indices at replay), tile pipelines (passed to
 // Metal 3, which this device refuses: no tile shaders; so imageblock tile kernels in source libraries are rewritten as compute kernels over the attachments, see tileToCompute), empty MTL4Archive, texture/sampler ids the driver only hands out after
 // an argument encoder has written the object (done once on first use, so ids a CPU writes into a buffer reach the shader).
@@ -78,6 +79,7 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
 @interface WexM4Run : NSObject {
 @public
     id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> ce; id<MTLBlitCommandEncoder> be; id<MTLRenderCommandEncoder> re; NSArray *sets; id lastPipeline; NSMutableArray *stamps, *resolves; MTLRenderPassDescriptor *pass; NSMutableArray *state; BOOL replaying;
+    id<MTLCommandQueue> queue; id<MTLCounterSampleBuffer> sb; NSUInteger nsb;
 }
 @end
 @implementation WexM4Run
@@ -108,6 +110,31 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
     return re;
 }
 - (void)endRender { [re endEncoding]; re = nil; }
+// everything encoded so far is run and finished: the GPU's results can be read. The rest goes into a new command buffer of the queue.
+- (void)sync {
+    [self end];
+    if (getenv("WEXMETAL4_DRYRUN")) return;
+    id<MTLCommandBuffer> old = cb; [old commit]; [old waitUntilCompleted];
+    cb = [queue commandBuffer]; cb.label = old.label; lastPipeline = nil;
+}
+// a GPU timestamp into the sample buffer, where the encoder that is open takes it (dispatch, draw and blit boundaries); NO if the
+// device cannot sample here, then the time is worked out when the command buffer is done
+- (BOOL)sample:(NSUInteger *)index {
+    id<MTLDevice> dev = cb.device;
+    if (!sb) {
+        id<MTLCounterSet> set = nil; for (id<MTLCounterSet> c in dev.counterSets) if ([c.name isEqualToString:MTLCommonCounterSetTimestamp]) set = c;
+        if (!set || ![dev supportsCounterSampling:MTLCounterSamplingPointAtDispatchBoundary] || ![dev supportsCounterSampling:MTLCounterSamplingPointAtBlitBoundary]) { nsb = NSUIntegerMax; return NO; }
+        MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new]; d.counterSet = set; d.storageMode = MTLStorageModeShared; d.sampleCount = 256;
+        NSError *e = nil; sb = [dev newCounterSampleBufferWithDescriptor:d error:&e];
+        if (!sb) { LOG("no counter sample buffer: %s", e.localizedDescription.UTF8String ?: "?"); nsb = NSUIntegerMax; return NO; }
+    }
+    if (nsb == NSUIntegerMax || nsb >= 256) return NO;
+    *index = nsb++;
+    if (ce) [ce sampleCountersInBuffer:sb atSampleIndex:*index withBarrier:YES];
+    else if (re) [re sampleCountersInBuffer:sb atSampleIndex:*index withBarrier:YES];
+    else [[self blit] sampleCountersInBuffer:sb atSampleIndex:*index withBarrier:YES];
+    return YES;
+}
 - (void)endCompute { [ce endEncoding]; ce = nil; }
 - (void)endBlit { [be endEncoding]; be = nil; }
 - (void)end { [self endCompute]; [self endBlit]; [self endRender]; }
@@ -171,7 +198,10 @@ typedef void (^Op)(WexM4Run *);
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)l error:(NSError **)e { LOG("archive miss (render)"); return nil; }
 - (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)d error:(NSError **)e { LOG("archive miss (binary function)"); return nil; }
 @end
-static void stampOp(WexM4Run *r, id heap, NSUInteger i) { if (!r->stamps) r->stamps = [NSMutableArray new]; [r->stamps addObject:@[heap, @(i)]]; }
+static void stampOp(WexM4Run *r, id heap, NSUInteger i) {
+    if (!r->stamps) r->stamps = [NSMutableArray new];
+    NSUInteger k = 0; [r->stamps addObject:[r sample:&k] ? @[heap, @(i), @(k)] : @[heap, @(i)]];
+}
 static void resolveOp(WexM4Run *r, WexM4Heap *h, NSRange range, id<MTLBuffer> b, NSUInteger off) {
     if (!r->resolves) r->resolves = [NSMutableArray new];
     [r->resolves addObject:[^{
@@ -311,18 +341,6 @@ static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4Acce
     unsupported("indirect instance counts and other acceleration structure descriptors"); return nil;
 }
 
-// dispatchThreads with the sizes in a buffer: Metal 3 only has threadgroups, so one thread turns the sizes into group counts
-static id<MTLComputePipelineState> groupsKernel(id<MTLDevice> d) {
-    static id<MTLComputePipelineState> p; static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void wexm4_groups(device const uint *a [[buffer(0)]], device uint *o [[buffer(1)]]) { for (uint i = 0; i < 3; i++) { uint t = max(a[3 + i], 1u); o[i] = (a[i] + t - 1) / t; } }\n";
-        NSError *e = nil; id<MTLLibrary> l = [d newLibraryWithSource:src options:nil error:&e];
-        p = [d newComputePipelineStateWithFunction:[l newFunctionWithName:@"wexm4_groups"] error:&e];
-        if (!p) fprintf(stderr, "wexmetal4: no helper for dispatchThreadsWithIndirectBuffer: %s\n", e.localizedDescription.UTF8String ?: "?");
-    });
-    return p;
-}
-
 // ---- tile functions as compute kernels ---------------------------------------------------------------------------------------
 // Handled: a kernel whose imageblock (implicit layout) struct has float or half members tied to colour attachments. The source of
 // the library is rewritten: the kernel becomes a plain function that gets a pixel loaded from and stored to the attachments, and
@@ -367,16 +385,16 @@ static NSString *tileToCompute(NSString *src, NSString *name, NSMutableArray<NSN
     NSMutableString *load = [NSMutableString new], *store = [NSMutableString new], *members = [NSMutableString new], *ctorP = [NSMutableString new], *ctorI = [NSMutableString new], *kparams = [NSMutableString new], *kargs = [NSMutableString new];
     for (NSTextCheckingResult *f in [fr matchesInString:body options:0 range:NSMakeRange(0, body.length)]) {
         NSString *type = [body substringWithRange:[f rangeAtIndex:1]], *field = [body substringWithRange:[f rangeAtIndex:2]]; int idx = [[body substringWithRange:[f rangeAtIndex:3]] intValue];
-        BOOL isFloat = [type hasPrefix:@"float"] || [type hasPrefix:@"half"];
-        if (!isFloat) { *err = [NSString stringWithFormat:@"imageblock member type %@ (only float and half are handled)", type]; return nil; }
+        NSString *el = ([type hasPrefix:@"float"] || [type hasPrefix:@"half"]) ? @"float" : ([type hasPrefix:@"uint"] || [type hasPrefix:@"ushort"] || [type hasPrefix:@"uchar"]) ? @"uint" : ([type hasPrefix:@"int"] || [type hasPrefix:@"short"] || [type hasPrefix:@"char"]) ? @"int" : nil;
+        if (!el) { *err = [NSString stringWithFormat:@"imageblock member type %@ (not a float, half or integer type)", type]; return nil; }
         int n = [type hasSuffix:@"4"] ? 4 : [type hasSuffix:@"3"] ? 3 : [type hasSuffix:@"2"] ? 2 : 1;
         [colors addObject:@(idx)];
-        [members appendFormat:@"  texture2d<float, access::read_write> t%d;\n", idx];
-        [ctorP appendFormat:@"%@texture2d<float, access::read_write> a%d", ctorP.length ? @", " : @"", idx]; [ctorI appendFormat:@"%@t%d(a%d)", ctorI.length ? @", " : @"", idx, idx];
-        [kparams appendFormat:@", texture2d<float, access::read_write> wexm4_c%d [[texture(%d)]]", idx, 16 + idx]; [kargs appendFormat:@"%@wexm4_c%d", kargs.length ? @", " : @"", idx];
+        [members appendFormat:@"  texture2d<%@, access::read_write> t%d;\n", el, idx];
+        [ctorP appendFormat:@"%@texture2d<%@, access::read_write> a%d", ctorP.length ? @", " : @"", el, idx]; [ctorI appendFormat:@"%@t%d(a%d)", ctorI.length ? @", " : @"", idx, idx];
+        [kparams appendFormat:@", texture2d<%@, access::read_write> wexm4_c%d [[texture(%d)]]", el, idx, 16 + idx]; [kargs appendFormat:@"%@wexm4_c%d", kargs.length ? @", " : @"", idx];
         NSString *comp = n == 1 ? @".x" : n == 2 ? @".xy" : n == 3 ? @".xyz" : @"";
         [load appendFormat:@"    cur.%@ = %@(t%d.read(at)%@);\n", field, type, idx, comp];
-        NSString *w = n == 1 ? [NSString stringWithFormat:@"float4(float(cur.%@), 0, 0, 0)", field] : n == 2 ? [NSString stringWithFormat:@"float4(float2(cur.%@), 0, 0)", field] : n == 3 ? [NSString stringWithFormat:@"float4(float3(cur.%@), 1)", field] : [NSString stringWithFormat:@"float4(cur.%@)", field];
+        NSString *w = n == 1 ? [NSString stringWithFormat:@"%1$@4(%1$@(cur.%2$@), 0, 0, 0)", el, field] : n == 2 ? [NSString stringWithFormat:@"%1$@4(%1$@2(cur.%2$@), 0, 0)", el, field] : n == 3 ? [NSString stringWithFormat:@"%1$@4(%1$@3(cur.%2$@), 1)", el, field] : [NSString stringWithFormat:@"%1$@4(cur.%2$@)", el, field];
         [store appendFormat:@"    t%d.write(%@, at);\n", idx, w];
     }
     if (!colors.count) { *err = @"the imageblock struct has no members tied to colour attachments"; return nil; }
@@ -515,25 +533,28 @@ static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass);   // 
     Op o = [self prepare:^(id<MTLComputeCommandEncoder> e) { [e dispatchThreadgroupsWithIndirectBuffer:b indirectBufferOffset:off threadsPerThreadgroup:t]; }];
     if (o) [self op:o];
 }
-// The sizes may be written by the GPU, but the group size has to be given when encoding: it is read from the buffer here if the CPU
-// can see it, else the pipeline's execution width is used. Groups are whole, so a grid that is not a multiple runs a few threads more.
+// The sizes may be written by the GPU and Metal 3 only has threadgroup counts there, so the work so far is finished, the sizes are
+// read and the dispatch is made exact (one more command buffer; WEXM4_INDIRECT_FAST=1 reads them without waiting, which is
+// only right if the CPU wrote them before the commit).
 - (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)a {
     NSUInteger off = 0; id<MTLBuffer> b = bufferAt(a, &off);
     if (!b) { unsupported("indirect dispatch from an address no buffer holds"); return; }
-    id<MTLDevice> dev = owner->dev; id<MTLComputePipelineState> conv = groupsKernel(dev);
-    if (!conv) return;
-    id<MTLBuffer> scratch = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
-    id<MTLComputePipelineState> p = pipeline;
+    id<MTLDevice> dev = owner->dev; id<MTLComputePipelineState> p = pipeline;
+    __block MTLSize grid = MTLSizeMake(1, 1, 1), group = MTLSizeMake(p.threadExecutionWidth, 1, 1);
+    BOOL fast = getenv("WEXM4_INDIRECT_FAST") != NULL;
     [self op:^(WexM4Run *r) {
-        id<MTLComputeCommandEncoder> e = [r compute];
-        [e setComputePipelineState:conv]; [e setBuffer:b offset:off atIndex:0]; [e setBuffer:scratch offset:0 atIndex:1];
-        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
-        [r->cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)scratch; (void)b; }];
+        const uint32_t *x = NULL; id<MTLBuffer> look = nil;
+        if (b.storageMode != MTLStorageModePrivate) { if (!fast) [r sync]; x = (const uint32_t *)((const char *)b.contents + off); }
+        else {
+            look = [dev newBufferWithLength:32 options:MTLResourceStorageModeShared];
+            [[r blit] copyFromBuffer:b sourceOffset:off toBuffer:look destinationOffset:0 size:24]; [r sync]; x = (const uint32_t *)look.contents;
+        }
+        if (getenv("WEXMETAL4_DRYRUN")) return;
+        grid = MTLSizeMake(x[0], x[1], x[2]); group = MTLSizeMake(x[3] ?: 1, x[4] ?: 1, x[5] ?: 1);
     }];
     Op o = [self prepare:^(id<MTLComputeCommandEncoder> e) {
-        MTLSize t = MTLSizeMake(p.threadExecutionWidth, 1, 1);
-        if (b.storageMode != MTLStorageModePrivate) { const uint32_t *x = (const uint32_t *)((const char *)b.contents + off); if (x[3] && x[4] && x[5]) t = MTLSizeMake(x[3], x[4], x[5]); }
-        [e dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:0 threadsPerThreadgroup:t];
+        if (!grid.width || !grid.height || !grid.depth) return;
+        [e dispatchThreads:grid threadsPerThreadgroup:group];
     }];
     if (o) [self op:o];
 }
@@ -916,19 +937,24 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
         id<MTLCommandBuffer> cb = [inner commandBuffer];
         cb.label = w.label;
         WexM4Run *run = [WexM4Run new];
-        run->cb = cb; run->sets = [sets arrayByAddingObjectsFromArray:w->sets];
+        run->cb = cb; run->queue = inner; run->sets = [sets arrayByAddingObjectsFromArray:w->sets];
         for (Op op in w->ops) op(run);
-        [run end];
+        [run end]; cb = run->cb;
         LOG("commit: command buffer %lu of %lu, %lu recorded operations", (unsigned long)i + 1, (unsigned long)n, (unsigned long)w->ops.count);
         if (run->stamps.count || run->resolves.count) {
             NSArray *st = run->stamps, *rs = run->resolves; dispatch_group_t g = pending; BOOL held = !dryRun(); if (held) dispatch_group_enter(g);
+            id<MTLCounterSampleBuffer> sbuf = run->sb; NSUInteger nsamples = run->nsb == NSUIntegerMax ? 0 : run->nsb;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> d) {
                 double t0 = d.GPUStartTime, t1 = d.GPUEndTime;
                 if (t1 <= 0 || t1 < t0) { t1 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; t0 = t1; }   // the driver gave no GPU times
+                NSData *real = sbuf && nsamples ? [sbuf resolveCounterRange:NSMakeRange(0, nsamples)] : nil;
+                const MTLCounterResultTimestamp *ticks = (const MTLCounterResultTimestamp *)real.bytes;
                 NSUInteger k = st.count;
                 for (NSUInteger j = 0; j < k; j++) {
                     WexM4Heap *h = st[j][0]; NSUInteger idx = [st[j][1] unsignedLongLongValue];
-                    if (idx < h->n) h->vals[idx] = (uint64_t)((t0 + (t1 - t0) * (k > 1 ? (double)j / (k - 1) : 0)) * 1e9);
+                    if (idx >= h->n) continue;
+                    if (((NSArray *)st[j]).count > 2 && ticks && [st[j][2] unsignedLongLongValue] < real.length / sizeof *ticks && ticks[[st[j][2] unsignedLongLongValue]].timestamp != MTLCounterErrorValue) { h->vals[idx] = ticks[[st[j][2] unsignedLongLongValue]].timestamp; continue; }
+                    h->vals[idx] = (uint64_t)((t0 + (t1 - t0) * (k > 1 ? (double)j / (k - 1) : 0)) * 1e9);   // no GPU sample: between start and end
                 }
                 for (void (^b)(void) in rs) b();
                 if (held) dispatch_group_leave(g);
@@ -1139,8 +1165,11 @@ extern "C" void wexMetal4Install(Class c) {
     }
     swap(c, @selector(newCounterHeapWithDescriptor:error:), ^id(id self, MTL4CounterHeapDescriptor *d, NSError **e) { LOG("newCounterHeap"); return owned([[WexM4Heap alloc] initWith:d]); });
     swap(c, @selector(newArchiveWithURL:error:), ^id(id self, NSURL *u, NSError **e) {
-        if (![[NSFileManager defaultManager] fileExistsAtPath:u.path]) { if (e) *e = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileNoSuchFileError userInfo:nil]; return nil; }
-        LOG("newArchive (empty stand-in)"); return owned([[WexM4Archive alloc] initOn:self]);
+        NSData *head = [NSData dataWithContentsOfURL:u options:NSDataReadingMappedIfSafe error:e];
+        // what metal-tt writes starts like a fat file (cbfebabe, cafebabe). It holds binaries for Apple and Intel GPU families it
+        // could build for; for this device there is none, so every lookup misses, as it does on an Intel Mac, and the app compiles
+        if (head.length < 8 || (memcmp(head.bytes, "\xcb\xfe\xba\xbe", 4) && memcmp(head.bytes, "\xca\xfe\xba\xbe", 4))) { if (e && !*e) *e = [NSError errorWithDomain:@"wexmetal4" code:11 userInfo:@{NSLocalizedDescriptionKey: @"not a Metal 4 archive"}]; return nil; }
+        LOG("newArchive (nothing in it for this GPU)"); return owned([[WexM4Archive alloc] initOn:self]);
     });
     {
         SEL sz = @selector(accelerationStructureSizesWithDescriptor:);

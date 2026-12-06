@@ -217,6 +217,17 @@ sudo pmset -a tcpkeepalive 0
 
 ---
 
+### 6.3. Ray tracing, mesh shader, dynamic library bằng phần mềm (`-wexrt`, macOS Tahoe 26.7.1, thử nghiệm)
+Kext `WhateverXe.kext` trong repo đã hỗ trợ `-wexrt`, nhưng `config.plist` **không** bật sẵn: nếu bật khi chưa có bản sao driver trong `/Library/GPUBundles/WexRT`, tiến trình Metal mới (sau 3 phút kể từ lúc boot) sẽ trỏ tới một driver không tồn tại. Cần WhateverXe Graphics 0.4.4 đã cài. Chạy trong `PostInstall/Tools/rt`, đúng thứ tự:
+
+1. Compiler adapter: `sh adapter.sh ~/gpu-tools/xecmesh` rồi `sudo sh adapter.sh install ~/gpu-tools/xecmesh`.
+2. Bản sao driver: `sh bundle.sh ~/gpu-tools/wex`. Lần đầu: `sudo cp -R ~/gpu-tools/wex/WexRT /Library/GPUBundles/ && sudo chown -R root:wheel /Library/GPUBundles/WexRT`. Các lần sau: `sudo sh driver.sh install ~/gpu-tools/wex`.
+3. Bật boot-arg: `sudo sh esp.sh install`, khởi động lại, đợi hơn 3 phút, kiểm tra bằng `sh system.sh`.
+
+Cập nhật macOS hoặc cài lại WhateverXe Graphics có thể ghi đè adapter. Tắt: `sudo sh esp.sh off`.
+
+---
+
 ## 7. Tài Liệu Kỹ Thuật Đính Kèm (Documentation Hub)
 
 Để tìm hiểu chi tiết từng khía cạnh kỹ thuật, bạn có thể tham khảo các tài liệu chuyên đề trong thư mục `docs/`:

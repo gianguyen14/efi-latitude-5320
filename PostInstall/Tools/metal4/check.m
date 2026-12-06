@@ -1,0 +1,485 @@
+// Metal 4 compute through the Metal 3 emulation: each case builds Metal 4 objects, runs them and compares with the CPU.
+// Run with run.sh; without "run" the work is only encoded (nothing is committed to the GPU).
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <stdlib.h>
+#include <string.h>
+
+static NSString *const SRC = @
+"#include <metal_stdlib>\nusing namespace metal;\n"
+"kernel void add(device const float *a [[buffer(0)]], device const float *b [[buffer(1)]], device float *c [[buffer(2)]], uint i [[thread_position_in_grid]]) { c[i] = a[i] + b[i]; }\n"
+"kernel void inc(device float *c [[buffer(0)]], uint i [[thread_position_in_grid]]) { c[i] += 1.0; }\n"
+"kernel void paint(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(float(p.x) / 64.0, float(p.y) / 64.0, 0.5, 1.0), p); }\n"
+"kernel void sample(texture2d<float, access::sample> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { out[p.y * 64 + p.x] = t.sample(s, (float2(p) + 0.5) / 64.0); }\n"
+"kernel void chase(device const ulong *ptr [[buffer(0)]], device float *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { device const float *p = (device const float *)ptr[0]; out[i] = p[i] * 2.0; }\n"
+"struct Args { texture2d<float> t; sampler s; };\n"
+"kernel void viaid(constant Args &a [[buffer(0)]], device float4 *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { o[i] = a.t.sample(a.s, float2(0.5, 0.5)); }\n"
+"kernel void setargs(device uint *a [[buffer(0)]]) { a[0] = 1000; a[1] = 1; a[2] = 1; a[3] = 64; a[4] = 1; a[5] = 1; }\n"
+"kernel void each(device float *c [[buffer(0)]], uint i [[thread_position_in_grid]]) { c[i] = float(i); }\n"
+"struct VOut { float4 p [[position]]; float4 c; };\n"
+"vertex VOut vfull(uint v [[vertex_id]], device const float4 *colour [[buffer(0)]]) { VOut o; o.p = float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0.5, 1); o.c = colour[0]; return o; }\n"
+"vertex VOut vz(uint v [[vertex_id]], device const float4 *colour [[buffer(0)]], device const float *z [[buffer(1)]]) { VOut o; o.p = float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, z[0], 1); o.c = colour[0]; return o; }\n"
+"vertex VOut vquad(uint v [[vertex_id]], device const float4 *colour [[buffer(0)]], device const float2 *pos [[buffer(1)]]) { VOut o; o.p = float4(pos[v], 0.5, 1); o.c = colour[0]; return o; }\n"
+"fragment float4 fflat(VOut v [[stage_in]]) { return v.c; }\n";
+
+static id<MTLDevice> dev; static id<MTL4Compiler> compiler; static id<MTLLibrary> lib; static id<MTL4CommandQueue> queue;
+static id<MTL4CommandAllocator> alloc; static BOOL run; static id<MTLSharedEvent> done; static uint64_t doneValue;
+static id<MTLComputePipelineState> pso(NSString *name) {
+    MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.name = name; f.library = lib;
+    d.computeFunctionDescriptor = f;
+    NSError *e = nil; id<MTLComputePipelineState> p = [compiler newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!p) { printf("pipeline %s: %s\n", name.UTF8String, e.localizedDescription.UTF8String); exit(2); }
+    return p;
+}
+static id<MTL4ArgumentTable> table(void) {
+    MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new]; d.maxBufferBindCount = 8; d.maxTextureBindCount = 4; d.maxSamplerStateBindCount = 2;
+    NSError *e = nil; id<MTL4ArgumentTable> t = [dev newArgumentTableWithDescriptor:d error:&e];
+    if (!t) { printf("argument table: %s\n", e.localizedDescription.UTF8String); exit(2); }
+    return t;
+}
+static id<MTLBuffer> buf(NSUInteger n) { return [dev newBufferWithLength:n options:MTLResourceStorageModeShared]; }
+static id<MTL4CommandBuffer> begin(void) { id<MTL4CommandBuffer> c = [dev newCommandBuffer]; [c beginCommandBufferWithAllocator:alloc]; return c; }
+// commit the buffers, then wait for the queue to signal; NO when the GPU did not answer in time
+static BOOL finish(NSArray<id<MTL4CommandBuffer>> *list, MTL4CommitOptions *o) {
+    id<MTL4CommandBuffer> a[8]; for (NSUInteger i = 0; i < list.count; i++) { a[i] = list[i]; [a[i] endCommandBuffer]; }
+    if (o) [queue commit:a count:list.count options:o]; else [queue commit:a count:list.count];
+    [queue signalEvent:done value:++doneValue];
+    if (!run) return YES;
+    return [done waitUntilSignaledValue:doneValue timeoutMS:30000];
+}
+typedef int (^Case)(void);   // returns the number of wrong values, -1 when not run
+#define CHECK(cond) do { if (!(cond)) bad++; } while (0)
+
+static int addCase(void) {
+    const int N = 1 << 16; id<MTLBuffer> a = buf(N * 4), b = buf(N * 4), c = buf(N * 4); float *pa = a.contents, *pb = b.contents, *pc = c.contents;
+    for (int i = 0; i < N; i++) { pa[i] = i; pb[i] = 3 * i; pc[i] = -1; }
+    id<MTL4ArgumentTable> t = table(); [t setAddress:a.gpuAddress atIndex:0]; [t setAddress:b.gpuAddress atIndex:1]; [t setAddress:c.gpuAddress atIndex:2];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"add")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < N; i++) CHECK(pc[i] == 4.0f * i); return bad;
+}
+static int copyFill(void) {   // fill, copy and a dispatch in one encoder, in order
+    const int N = 1024; id<MTLBuffer> a = buf(N * 4), b = buf(N * 4); float *pa = a.contents, *pb = b.contents;
+    memset(pa, 0xff, N * 4); memset(pb, 0xff, N * 4);
+    id<MTL4ArgumentTable> t = table(); [t setAddress:b.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e fillBuffer:a range:NSMakeRange(0, N * 4) value:0];
+    [e copyFromBuffer:a sourceOffset:0 toBuffer:b destinationOffset:0 size:N * 4];
+    [e setComputePipelineState:pso(@"inc")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < N; i++) CHECK(pb[i] == 1.0f); return bad;
+}
+static int textureCase(void) {   // a texture reached through the argument table, then copied out
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td]; id<MTLBuffer> out = buf(64 * 64 * 16); float *p = out.contents; memset(p, 0, 64 * 64 * 16);
+    id<MTL4ArgumentTable> t = table(); [t setTexture:tex.gpuResourceID atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"paint")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    [e copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:64 * 16 destinationBytesPerImage:64 * 64 * 16];
+    [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0;
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) { float *q = p + (y * 64 + x) * 4; CHECK(q[0] == x / 64.0f && q[1] == y / 64.0f && q[2] == 0.5f && q[3] == 1.0f); }
+    return bad;
+}
+static int samplerCase(void) {   // texture and sampler ids together
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead; id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+    float px[64 * 64 * 4]; for (int i = 0; i < 64 * 64; i++) { px[4 * i] = i; px[4 * i + 1] = 1; px[4 * i + 2] = 2; px[4 * i + 3] = 3; }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:px bytesPerRow:64 * 16];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.supportArgumentBuffers = YES; id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:sd];
+    id<MTLBuffer> out = buf(64 * 64 * 16); float *p = out.contents; memset(p, 0, 64 * 64 * 16);
+    id<MTL4ArgumentTable> t = table(); [t setTexture:tex.gpuResourceID atIndex:0]; [t setSamplerState:s.gpuResourceID atIndex:0]; [t setAddress:out.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"sample")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < 64 * 64; i++) CHECK(p[4 * i] == i && p[4 * i + 3] == 3); return bad;
+}
+static int ordered(void) {   // two buffers in one commit, the second reads what the first wrote, with a queue-level event between
+    const int N = 4096; id<MTLBuffer> c = buf(N * 4); float *p = c.contents; memset(p, 0, N * 4);
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> one = begin(), two = begin();
+    id<MTL4ComputeCommandEncoder> e = [one computeCommandEncoder]; [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    e = [two computeCommandEncoder]; [e setComputePipelineState:pso(@"inc")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    id<MTLSharedEvent> mid = [dev newSharedEvent];
+    [one endCommandBuffer]; id<MTL4CommandBuffer> a[1] = {one}; [queue commit:a count:1]; [queue signalEvent:mid value:1];
+    [queue waitForEvent:mid value:1]; [two endCommandBuffer]; a[0] = two; [queue commit:a count:1]; [queue signalEvent:done value:++doneValue];
+    if (!run) return -1; if (![done waitUntilSignaledValue:doneValue timeoutMS:30000]) return -2;
+    int bad = 0; for (int i = 0; i < N; i++) CHECK(p[i] == i + 1.0f); return bad;
+}
+static int indirect(void) {   // threadgroup counts read from a buffer by address
+    const int N = 256; id<MTLBuffer> c = buf(N * 4), args = buf(16); float *p = c.contents; memset(p, 0, N * 4);
+    uint32_t *g = args.contents; g[0] = 4; g[1] = 1; g[2] = 1;
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreadgroupsWithIndirectBuffer:args.gpuAddress threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < N; i++) CHECK(p[i] == i); return bad;
+}
+static int residency(void) {   // a pointer the shader reads from memory, only made resident by a residency set
+    const int N = 512; id<MTLBuffer> data = buf(N * 4), ptr = buf(8), out = buf(N * 4); float *d = data.contents, *o = out.contents; for (int i = 0; i < N; i++) { d[i] = i; o[i] = 0; }
+    *(uint64_t *)ptr.contents = data.gpuAddress;
+    NSError *e = nil; id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+    if (!rs) { printf("residency set: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    [rs addAllocation:data]; [rs commit]; [queue addResidencySet:rs];
+    id<MTL4ArgumentTable> t = table(); [t setAddress:ptr.gpuAddress atIndex:0]; [t setAddress:out.gpuAddress atIndex:1];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:pso(@"chase")]; [en setArgumentTable:t]; [en dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [en endEncoding];
+    BOOL ok = finish(@[cb], nil); [queue removeResidencySet:rs];
+    if (!ok) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < N; i++) CHECK(o[i] == 2.0f * i); return bad;
+}
+static int feedback(void) {
+    id<MTLBuffer> c = buf(64 * 4); id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    __block int calls = 0; __block BOOL noError = NO; dispatch_semaphore_t s = dispatch_semaphore_create(0);
+    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { calls++; noError = f.error == nil && f.GPUEndTime >= f.GPUStartTime; dispatch_semaphore_signal(s); }];
+    if (!finish(@[cb], o)) return -2;
+    if (!run) return -1; if (dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) return 1;
+    return calls == 1 && noError ? 0 : 1;
+}
+
+static id<MTLTexture> target(MTLPixelFormat f, MTLTextureUsage u) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:64 height:64 mipmapped:NO];
+    d.usage = u; d.storageMode = f == MTLPixelFormatDepth32Float ? MTLStorageModePrivate : MTLStorageModeShared; return [dev newTextureWithDescriptor:d];
+}
+static id<MTLRenderPipelineState> rpsoIn(NSString *v, MTLPixelFormat format, id<MTLLibrary> library, NSString *fragment) {
+    MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
+    vf.name = v; vf.library = library; ff.name = fragment; ff.library = library; d.vertexFunctionDescriptor = vf; d.fragmentFunctionDescriptor = ff;
+    d.colorAttachments[0].pixelFormat = format;
+    NSError *e = nil; id<MTLRenderPipelineState> p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!p) { printf("render pipeline %s: %s\n", v.UTF8String, e.localizedDescription.UTF8String); exit(2); }
+    return p;
+}
+static id<MTLRenderPipelineState> rpso(NSString *v) { return rpsoIn(v, MTLPixelFormatRGBA8Unorm, lib, @"fflat"); }
+static MTL4RenderPassDescriptor *pass(id<MTLTexture> c, id<MTLTexture> depth) {
+    MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
+    p.colorAttachments[0].texture = c; p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].storeAction = MTLStoreActionStore;
+    p.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    if (depth) { p.depthAttachment.texture = depth; p.depthAttachment.loadAction = MTLLoadActionClear; p.depthAttachment.clearDepth = 1; p.depthAttachment.storeAction = MTLStoreActionDontCare; }
+    return p;
+}
+static id<MTLBuffer> vec4(float r, float g, float b) { id<MTLBuffer> x = buf(16); float *p = x.contents; p[0] = r; p[1] = g; p[2] = b; p[3] = 1; return x; }
+static int pixels(id<MTLTexture> t, int (^want)(int x, int y, const uint8_t *p)) {
+    uint8_t px[64 * 64 * 4]; [t getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+    int bad = 0; for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) bad += !want(x, y, px + (y * 64 + x) * 4); return bad;
+}
+static int drawFull(void) {
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget); id<MTLBuffer> c = vec4(1, 0, 0);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [e setRenderPipelineState:rpso(@"vfull")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 255 && p[1] == 0 && p[2] == 0; });
+}
+static int tableChanges(void) {   // the table is read when each draw is encoded: A everywhere, then B on the right half
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget); id<MTLBuffer> a = vec4(1, 0, 0), b = vec4(0, 1, 0);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:a.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [e setRenderPipelineState:rpso(@"vfull")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [tab setAddress:b.gpuAddress atIndex:0]; [e setScissorRect:(MTLScissorRect){32, 0, 32, 64}];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return x < 32 ? (p[0] == 255 && p[1] == 0) : (p[0] == 0 && p[1] == 255); });
+}
+static int depthCase(void) {   // the pipeline never names a depth format; the pass has one
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget), z = target(MTLPixelFormatDepth32Float, MTLTextureUsageRenderTarget);
+    id<MTLBuffer> red = vec4(1, 0, 0), green = vec4(0, 1, 0), near = buf(4), far = buf(4); *(float *)near.contents = 0.2f; *(float *)far.contents = 0.8f;
+    id<MTL4ArgumentTable> tab = table();
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> ds = [dev newDepthStencilStateWithDescriptor:dd];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, z)];
+    [e setRenderPipelineState:rpso(@"vz")]; [e setDepthStencilState:ds]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [tab setAddress:red.gpuAddress atIndex:0]; [tab setAddress:near.gpuAddress atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [tab setAddress:green.gpuAddress atIndex:0]; [tab setAddress:far.gpuAddress atIndex:1]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 255 && p[1] == 0; });
+}
+static int indexed(void) {   // a quad from four vertices and an index buffer, both reached by address
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget); id<MTLBuffer> c = vec4(0, 0, 1), pos = buf(32), idx = buf(12);
+    float *pp = pos.contents; float q[8] = {-1, -1, 1, -1, -1, 1, 1, 1}; memcpy(pp, q, 32); uint16_t *ip = idx.contents; uint16_t ii[6] = {0, 1, 2, 2, 1, 3}; memcpy(ip, ii, 12);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0]; [tab setAddress:pos.gpuAddress atIndex:1];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [e setRenderPipelineState:rpso(@"vquad")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:idx.gpuAddress indexBufferLength:12]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 0 && p[2] == 255; });
+}
+static int indirectDraw(void) {
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget); id<MTLBuffer> c = vec4(1, 1, 0), args = buf(16);
+    uint32_t *a = args.contents; a[0] = 3; a[1] = 1; a[2] = 0; a[3] = 0;
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [e setRenderPipelineState:rpso(@"vfull")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:args.gpuAddress]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 255 && p[1] == 255 && p[2] == 0; });
+}
+static int renderThenCompute(void) {   // one command buffer: a render pass, then a compute encoder that reads what it drew
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead); id<MTLBuffer> c = vec4(0, 1, 0);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [e setRenderPipelineState:rpso(@"vfull")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+    id<MTLBuffer> out = buf(256); memset(out.contents, 0, 256); id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256]; [ce endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; uint8_t *p = out.contents; for (int x = 0; x < 64; x++) bad += !(p[4 * x] == 0 && p[4 * x + 1] == 255); return bad;
+}
+
+// a mesh shader draw through a Metal 4 mesh pipeline (needs the mesh emulation: the driver copy, not just this test's hook)
+static NSString *const MESH = @
+"#include <metal_stdlib>\nusing namespace metal;\n"
+"struct MV { float4 p [[position]]; float4 c; };\n"
+"using M = metal::mesh<MV, void, 3, 1, topology::triangle>;\n"
+"[[mesh]] void mfull(M out, device const float4 *colour [[buffer(0)]], uint t [[thread_index_in_threadgroup]]) {\n"
+"    if (t != 0) return;\n"
+"    out.set_primitive_count(1); float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};\n"
+"    for (uint i = 0; i < 3; i++) { MV v; v.p = float4(p[i], 0.5, 1); v.c = colour[0]; out.set_vertex(i, v); out.set_index(i, i); }\n"
+"}\n"
+"fragment float4 mflat(MV v [[stage_in]]) { return v.c; }\n";
+static int meshCase(void) {
+    if (!getenv("WEXM4_MESH")) return -3;      // only where the mesh emulation is in the process (BUNDLES=, SYSTEM=1)
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = MESH; NSError *e = nil; id<MTLLibrary> ml = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!ml) { printf("mesh library: %s\n", e.localizedDescription.UTF8String); return -3; }
+    MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *mf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
+    mf.name = @"mfull"; mf.library = ml; ff.name = @"mflat"; ff.library = ml; d.meshFunctionDescriptor = mf; d.fragmentFunctionDescriptor = ff;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.maxTotalThreadsPerMeshThreadgroup = 32;
+    id<MTLRenderPipelineState> ps = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!ps) { printf("mesh pipeline: %s\n", e.localizedDescription.UTF8String); return -3; }
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget); id<MTLBuffer> c = vec4(1, 0, 1);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [en setRenderPipelineState:ps]; [en setArgumentTable:tab atStages:MTLRenderStageMesh | MTLRenderStageFragment];
+    [en drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 255 && p[1] == 0 && p[2] == 255; });
+}
+// what an app does to show a frame: a layer, its drawable, waitForDrawable, work, signalDrawable, present
+static int layerCase(void) {
+    CAMetalLayer *layer = [CAMetalLayer layer]; layer.device = dev; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = NO; layer.drawableSize = CGSizeMake(64, 64);
+    id<MTLResidencySet> lrs = layer.residencySet; printf("layer residency set: %s\n", lrs ? "yes" : "none"); [queue addResidencySet:lrs];      // nil on this driver, and apps (Apple's sample) pass it as it is
+    id<MTLBuffer> c = vec4(0, 1, 1), out = buf(64 * 64 * 4); memset(out.contents, 0, 64 * 64 * 4);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    int bad = 0;
+    for (int frame = 0; frame < 5; frame++) {
+        id<CAMetalDrawable> dr = [layer nextDrawable];
+        if (!dr) { printf("no drawable\n"); return -2; }
+        [queue waitForDrawable:dr];
+        id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(dr.texture, nil)];
+        [e setRenderPipelineState:rpsoIn(@"vfull", MTLPixelFormatBGRA8Unorm, lib, @"fflat")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce copyFromTexture:dr.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:64 * 256]; [ce endEncoding];
+        if (!finish(@[cb], nil)) return -2;
+        [queue signalDrawable:dr]; [dr present];
+        if (!run) continue;
+        const uint8_t *p = out.contents; for (int i = 0; i < 64 * 64; i++) bad += !(p[4 * i] == 255 && p[4 * i + 1] == 255 && p[4 * i + 2] == 0);   // BGRA: cyan is B 255, G 255, R 0
+    }
+    return run ? bad : -1;
+}
+
+
+static int threadsCase(void) {   // dispatchThreads with the sizes in a buffer (the group counts are worked out on the GPU)
+    const int N = 1024; id<MTLBuffer> c = buf(N * 4), args = buf(32); float *p = c.contents; for (int i = 0; i < N; i++) p[i] = -1;
+    uint32_t *g = args.contents; g[0] = 1000; g[1] = 1; g[2] = 1; g[3] = 64; g[4] = 1; g[5] = 1;
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreadsWithIndirectBuffer:args.gpuAddress]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < 1000; i++) CHECK(p[i] == i); for (int i = 1000; i < N; i++) CHECK(p[i] == -1); return bad;
+}
+static int threadsGpu(void) {   // the sizes are written by a kernel in the same command buffer: they are read after it ran
+    const int N = 1024; id<MTLBuffer> c = buf(N * 4), args = buf(32); float *p = c.contents; for (int i = 0; i < N; i++) p[i] = -1;
+    uint32_t *g = args.contents; for (int i = 0; i < 6; i++) g[i] = 1;
+    id<MTL4ArgumentTable> ta = table(), t = table(); [ta setAddress:args.gpuAddress atIndex:0]; [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"setargs")]; [e setArgumentTable:ta]; [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreadsWithIndirectBuffer:args.gpuAddress]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < 1000; i++) CHECK(p[i] == i); for (int i = 1000; i < N; i++) CHECK(p[i] == -1); return bad;
+}
+static int counters(void) {   // two timestamps around a dispatch, resolved into a buffer
+    MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 4;
+    NSError *err = nil; id<MTL4CounterHeap> heap = [dev newCounterHeapWithDescriptor:hd error:&err];
+    if (!heap) { printf("counter heap: %s\n", err.localizedDescription.UTF8String ?: "nil"); return -2; }
+    id<MTLBuffer> c = buf(4096 * 4), out = buf(64); memset(out.contents, 0, 64);
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:heap atIndex:0];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(4096, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:heap atIndex:1];
+    [e endEncoding];
+    [cb resolveCounterHeap:heap withRange:NSMakeRange(0, 2) intoBuffer:MTL4BufferRangeMake(out.gpuAddress, 64) waitFence:nil updateFence:nil];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; uint64_t *v = out.contents; CHECK(v[0] != 0); CHECK(v[1] >= v[0]); if (bad) printf("counters: %llu %llu\n", v[0], v[1]);
+    if (getenv("WEXM4_SHOW")) printf("counters: %llu %llu (delta %llu)\n", v[0], v[1], v[1] - v[0]); NSData *d = [heap resolveCounterRange:NSMakeRange(0, 2)]; CHECK(d.length == 16 && !memcmp(d.bytes, v, 16));
+    return bad;
+}
+static int meshResidency(void) {   // the mesh case again with a residency set on the queue: the object and mesh stages take it
+    id<MTLBuffer> x = buf(256); NSError *e = nil; id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+    if (!rs) return -2;
+    [rs addAllocation:x]; [rs commit]; [queue addResidencySet:rs];
+    int r = meshCase(); [queue removeResidencySet:rs]; return r;
+}
+static int tileWith(MTLTextureUsage usage) {   // a tile function between two draws of one pass: it swaps red and green; a scissor set before it still holds after
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Px { half4 c [[color(0)]]; };\n"
+        "kernel void tilek(imageblock<Px, imageblock_layout_implicit> blk, ushort2 tid [[thread_position_in_threadgroup]]) { threadgroup_imageblock Px *p = blk.data(tid); p->c = half4(p->c.g, p->c.r, p->c.b, p->c.a); }\n";
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; NSError *e = nil; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!l) { printf("tile library: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    MTL4TileRenderPipelineDescriptor *d = [MTL4TileRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"tilek"; d.tileFunctionDescriptor = f;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.threadgroupSizeMatchesTileSize = YES;
+    id<MTLRenderPipelineState> tile = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!tile) { printf("tile pipeline: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, usage);
+    id<MTLBuffer> c1 = vec4(1, 0.5, 0.25), c2 = vec4(0, 1, 0);
+    id<MTL4ArgumentTable> t1 = table(), t2 = table(); [t1 setAddress:c1.gpuAddress atIndex:0]; [t2 setAddress:c2.gpuAddress atIndex:0];
+    id<MTLRenderPipelineState> draw = rpso(@"vfull");
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [en setRenderPipelineState:draw]; [en setArgumentTable:t1 atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en setScissorRect:(MTLScissorRect){0, 0, 32, 32}];
+    [en setRenderPipelineState:tile]; [en dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [en setRenderPipelineState:draw]; [en setArgumentTable:t2 atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    return pixels(t, ^int(int x, int y, const uint8_t *p) {
+        if (x < 32 && y < 32) return p[0] == 0 && p[1] == 255 && p[2] == 0;
+        return abs(p[0] - 128) <= 1 && p[1] == 255 && abs(p[2] - 64) <= 1;
+    });
+}
+static int tileCase(void) { return tileWith(MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite); }
+static int tileShadow(void) { return tileWith(MTLTextureUsageRenderTarget); }   // the attachment cannot be written by a shader: a copy is worked on
+static int tileInt(void) {   // integer members: a counter in the attachment goes up by five
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Px { uint4 c [[color(0)]]; };\n"
+        "kernel void tilei(imageblock<Px, imageblock_layout_implicit> blk, ushort2 tid [[thread_position_in_threadgroup]]) { threadgroup_imageblock Px *p = blk.data(tid); p->c.x += 5; }\n";
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; NSError *e = nil; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!l) { printf("tile library: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    MTL4TileRenderPipelineDescriptor *d = [MTL4TileRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"tilei"; d.tileFunctionDescriptor = f;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Uint; d.threadgroupSizeMatchesTileSize = YES;
+    id<MTLRenderPipelineState> tile = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!tile) { printf("tile pipeline: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Uint, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+    MTL4RenderPassDescriptor *p = pass(t, nil); p.colorAttachments[0].clearColor = MTLClearColorMake(3, 0, 0, 0);
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:p];
+    [en setRenderPipelineState:tile]; [en dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    return pixels(t, ^int(int x, int y, const uint8_t *q) { return q[0] == 8 && q[1] == 0; });
+}
+static int archiveCase(void) {
+    int bad = 0; NSError *e = nil;
+    CHECK([dev newArchiveWithURL:[NSURL fileURLWithPath:@"/nonexistent/none.mtlpsa"] error:&e] == nil);
+    CHECK([dev newArchiveWithURL:[NSURL fileURLWithPath:@"/etc/hosts"] error:&e] == nil);   // not an archive
+    NSString *made = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wexm4.archive"]; unsigned char hdr[16] = {0xcb, 0xfe, 0xba, 0xbe, 0, 0, 0, 0x20, 1, 0, 0, 0x13, 0, 0, 0, 0};
+    [[NSData dataWithBytes:hdr length:16] writeToFile:made atomically:YES];
+    id<MTL4Archive> a = [dev newArchiveWithURL:[NSURL fileURLWithPath:made] error:&e];
+    CHECK(a != nil); MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
+    CHECK([a newComputePipelineStateWithDescriptor:d error:&e] == nil);
+    return run ? bad : -1;
+}
+static NSString *const TRACE = @"#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal; using namespace raytracing;\n"
+"struct Ray { float4 o, d; };\nstruct Hit { float t; int prim, inst, user; };\n"
+"kernel void trace(instance_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+"    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);\n    intersector<triangle_data, instancing> x;\n    auto h = x.intersect(r, a);\n    bool none = h.type == intersection_type::none;\n"
+"    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.instance_id), 0};\n}\n";
+static int accel(void) {   // a triangle structure and an instance structure (two instances) built through Metal 4, then rays against it
+    if (!getenv("WEXM4_MESH")) return -3;
+    float tri[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0}; id<MTLBuffer> vb = [dev newBufferWithBytes:tri length:sizeof tri options:MTLResourceStorageModeShared];
+    MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+    g.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress, sizeof tri); g.vertexFormat = MTLAttributeFormatFloat3; g.vertexStride = 12; g.triangleCount = 1;
+    MTL4PrimitiveAccelerationStructureDescriptor *pd = [MTL4PrimitiveAccelerationStructureDescriptor new]; pd.geometryDescriptors = @[g];
+    MTLAccelerationStructureSizes z = [dev accelerationStructureSizesWithDescriptor:pd];
+    if (!z.accelerationStructureSize) { printf("accel: no size\n"); return -2; }
+    id<MTLAccelerationStructure> blas = [dev newAccelerationStructureWithSize:z.accelerationStructureSize];
+    id<MTLBuffer> scratch = buf(MAX(z.buildScratchBufferSize, 4096)), csize = buf(16); *(uint32_t *)csize.contents = 0;
+    MTLIndirectAccelerationStructureInstanceDescriptor inst[2]; memset(inst, 0, sizeof inst);
+    for (int k = 0; k < 2; k++) {
+        inst[k].transformationMatrix.columns[0] = (MTLPackedFloat3){{1, 0, 0}}; inst[k].transformationMatrix.columns[1] = (MTLPackedFloat3){{0, 1, 0}}; inst[k].transformationMatrix.columns[2] = (MTLPackedFloat3){{0, 0, 1}};
+        inst[k].transformationMatrix.columns[3] = (MTLPackedFloat3){{k * 2.0f, 0, 0}}; inst[k].mask = 0xff; inst[k].userID = 7 + k; inst[k].accelerationStructureID = blas.gpuResourceID;
+    }
+    id<MTLBuffer> ib = [dev newBufferWithBytes:inst length:sizeof inst options:MTLResourceStorageModeShared];
+    MTL4InstanceAccelerationStructureDescriptor *td = [MTL4InstanceAccelerationStructureDescriptor new];
+    td.instanceDescriptorBuffer = MTL4BufferRangeMake(ib.gpuAddress, sizeof inst); td.instanceCount = 2; td.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    MTLAccelerationStructureSizes tz = [dev accelerationStructureSizesWithDescriptor:td];
+    id<MTLAccelerationStructure> tlas = [dev newAccelerationStructureWithSize:tz.accelerationStructureSize];
+    id<MTLBuffer> scratch2 = buf(MAX(tz.buildScratchBufferSize, 4096));
+    const int NX = 24, NY = 12, N = NX * NY; id<MTLBuffer> rays = buf(N * 32), hits = buf(N * 16); float *rp = rays.contents; memset(hits.contents, 0, N * 16);
+    for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) { float *r = rp + (j * NX + i) * 8; r[0] = -0.25f + 3.5f * (i + 0.5f) / NX; r[1] = -0.25f + 1.5f * (j + 0.5f) / NY; r[2] = -1; r[3] = 0; r[4] = 0; r[5] = 0; r[6] = 1; r[7] = 0; }
+    NSError *err = nil; id<MTLLibrary> tl = [dev newLibraryWithSource:TRACE options:nil error:&err];
+    id<MTLComputePipelineState> tp = tl ? [dev newComputePipelineStateWithFunction:[tl newFunctionWithName:@"trace"] error:&err] : nil;
+    if (!tp) { printf("accel: trace kernel: %s\n", err.localizedDescription.UTF8String ?: "nil"); return -2; }
+    id<MTL4ArgumentTable> t = table(); [t setResource:tlas.gpuResourceID atBufferIndex:0]; [t setAddress:rays.gpuAddress atIndex:1]; [t setAddress:hits.gpuAddress atIndex:2];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e buildAccelerationStructure:blas descriptor:pd scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress, scratch.length)];
+    [e buildAccelerationStructure:tlas descriptor:td scratchBuffer:MTL4BufferRangeMake(scratch2.gpuAddress, scratch2.length)];
+    [e writeCompactedAccelerationStructureSize:blas toBuffer:MTL4BufferRangeMake(csize.gpuAddress, 16)];
+    [e setComputePipelineState:tp]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; CHECK(*(uint32_t *)csize.contents > 0);
+    struct H { float t; int prim, inst, user; } *h = hits.contents; int seen = 0;
+    for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) {
+        float x = rp[(j * NX + i) * 8], y = rp[(j * NX + i) * 8 + 1]; int want = -1; BOOL edge = NO;
+        for (int k = 0; k < 2; k++) { float lx = x - 2 * k; if (lx >= 0 && y >= 0 && lx + y <= 1) want = k; if (fabsf(lx) < .01f || fabsf(y) < .01f || fabsf(lx + y - 1) < .01f) edge = YES; }
+        if (edge) continue; seen++;
+        struct H r = h[j * NX + i]; if (r.inst != want || (want >= 0 && fabsf(r.t - 1) > 1e-3f)) bad++;
+    }
+    if (bad) printf("accel: %d of %d rays differ\n", bad, seen);
+    return bad;
+}
+
+static int idsInBuffer(void) {   // a texture and a sampler reached through ids the CPU wrote into a buffer, with no argument table for them
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:4 height:4 mipmapped:NO]; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td]; float px[4 * 4 * 4]; for (int i = 0; i < 16; i++) { px[i * 4] = 0.25f; px[i * 4 + 1] = 0.5f; px[i * 4 + 2] = 0.75f; px[i * 4 + 3] = 1.0f; }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:px bytesPerRow:64];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.supportArgumentBuffers = YES; id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+    id<MTLBuffer> args = buf(16), out = buf(64); memset(out.contents, 0, 64);
+    ((MTLResourceID *)args.contents)[0] = tex.gpuResourceID; ((MTLResourceID *)args.contents)[1] = smp.gpuResourceID;
+    NSError *e = nil; id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+    if (!rs) return -2;
+    [rs addAllocation:tex]; [rs commit]; [queue addResidencySet:rs];
+    id<MTL4ArgumentTable> t = table(); [t setAddress:args.gpuAddress atIndex:0]; [t setAddress:out.gpuAddress atIndex:1];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:pso(@"viaid")]; [en setArgumentTable:t]; [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [en endEncoding];
+    BOOL ok = finish(@[cb], nil); [queue removeResidencySet:rs];
+    if (!ok) return -2;
+    if (!run) return -1; float *o = out.contents; int bad = 0; CHECK(o[0] == 0.25f && o[1] == 0.5f && o[2] == 0.75f && o[3] == 1.0f); if (bad) printf("ids: got %g %g %g %g; ids %llx %llx\n", o[0], o[1], o[2], o[3], ((uint64_t *)args.contents)[0], ((uint64_t *)args.contents)[1]); return bad;
+}
+int main(int argc, char **argv) { @autoreleasepool {
+    run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
+    dev = MTLCreateSystemDefaultDevice();
+    if (![dev supportsFamily:(MTLGPUFamily)5002]) { printf("STOP: the device does not report Metal 4 (nothing inserted, or WEXRT_METAL4=0)\n"); return 2; }
+    queue = [dev newMTL4CommandQueue]; alloc = [dev newCommandAllocator]; done = [dev newSharedEvent];
+    compiler = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:NULL];
+    if (!queue || !alloc || !compiler) { printf("STOP: queue %p allocator %p compiler %p\n", queue, alloc, compiler); return 2; }
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = SRC; NSError *e = nil; lib = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!lib) { printf("library: %s\n", e.localizedDescription.UTF8String); return 2; }
+    struct { const char *name; int (*fn)(void); } cases[] = {{"add", addCase}, {"copyfill", copyFill}, {"texture", textureCase}, {"sampler", samplerCase}, {"ordered", ordered},
+        {"indirect", indirect}, {"residency", residency}, {"feedback", feedback},
+        {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase},
+        {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer}};
+    int failed = 0;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        if (only && strcmp(only, cases[i].name)) continue;
+        int bad = cases[i].fn();
+        if (bad == -1) printf("%-9s encoded and replayed, not executed\n", cases[i].name);
+        else if (bad == -3) printf("%-9s skipped: not available here (mesh/RT emulation needs BUNDLES= or SYSTEM=1; a tile pipeline needs a device with tile shaders)\n", cases[i].name);
+        else if (bad == -2) { printf("%-9s the GPU did not answer in 30 s (or setup failed)\n", cases[i].name); failed++; }
+        else { printf("%-9s wrong %d\n", cases[i].name, bad); failed += bad != 0; }
+        fflush(stdout);
+    }
+    return failed ? 1 : 0;
+}}

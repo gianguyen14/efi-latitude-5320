@@ -9,7 +9,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d /tmp/metal4.XXXXXX) || exit 1
 trap 'rm -rf "$out"' EXIT
-clang -fobjc-arc -O2 -Wall -framework Foundation -framework Metal -framework QuartzCore "$here/check.m" -o "$out/check" || exit 1
+clang -fobjc-arc -O2 -Wall -Wno-missing-braces -framework Foundation -framework Metal -framework QuartzCore "$here/check.m" -o "$out/check" || exit 1
 case "${1:-}" in run) ;; *) export WEXMETAL4_DRYRUN=1 ;; esac
 [ -z "${SYSTEM:-}" ] || { WEXM4_MESH=1 WEXRT_METAL4=1 "$out/check" "$@"; exit; }
 if [ -n "${BUNDLES:-}" ]; then

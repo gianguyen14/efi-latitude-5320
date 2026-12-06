@@ -12,6 +12,8 @@ static NSString *const SRC = @
 "kernel void paint(texture2d<float, access::write> t [[texture(0)]], uint2 p [[thread_position_in_grid]]) { t.write(float4(float(p.x) / 64.0, float(p.y) / 64.0, 0.5, 1.0), p); }\n"
 "kernel void sample(texture2d<float, access::sample> t [[texture(0)]], sampler s [[sampler(0)]], device float4 *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) { out[p.y * 64 + p.x] = t.sample(s, (float2(p) + 0.5) / 64.0); }\n"
 "kernel void chase(device const ulong *ptr [[buffer(0)]], device float *out [[buffer(1)]], uint i [[thread_position_in_grid]]) { device const float *p = (device const float *)ptr[0]; out[i] = p[i] * 2.0; }\n"
+"struct Args { texture2d<float> t; sampler s; };\n"
+"kernel void viaid(constant Args &a [[buffer(0)]], device float4 *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { o[i] = a.t.sample(a.s, float2(0.5, 0.5)); }\n"
 "kernel void each(device float *c [[buffer(0)]], uint i [[thread_position_in_grid]]) { c[i] = float(i); }\n"
 "struct VOut { float4 p [[position]]; float4 c; };\n"
 "vertex VOut vfull(uint v [[vertex_id]], device const float4 *colour [[buffer(0)]]) { VOut o; o.p = float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0.5, 1); o.c = colour[0]; return o; }\n"
@@ -285,6 +287,103 @@ static int layerCase(void) {
     return run ? bad : -1;
 }
 
+
+static int threadsCase(void) {   // dispatchThreads with the sizes in a buffer (the group counts are worked out on the GPU)
+    const int N = 1024; id<MTLBuffer> c = buf(N * 4), args = buf(32); float *p = c.contents; for (int i = 0; i < N; i++) p[i] = -1;
+    uint32_t *g = args.contents; g[0] = 1000; g[1] = 1; g[2] = 1; g[3] = 64; g[4] = 1; g[5] = 1;
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreadsWithIndirectBuffer:args.gpuAddress]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; for (int i = 0; i < 1000; i++) CHECK(p[i] == i); return bad;
+}
+static int counters(void) {   // two timestamps around a dispatch, resolved into a buffer
+    MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 4;
+    NSError *err = nil; id<MTL4CounterHeap> heap = [dev newCounterHeapWithDescriptor:hd error:&err];
+    if (!heap) { printf("counter heap: %s\n", err.localizedDescription.UTF8String ?: "nil"); return -2; }
+    id<MTLBuffer> c = buf(4096 * 4), out = buf(64); memset(out.contents, 0, 64);
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:heap atIndex:0];
+    [e setComputePipelineState:pso(@"each")]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(4096, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:heap atIndex:1];
+    [e endEncoding];
+    [cb resolveCounterHeap:heap withRange:NSMakeRange(0, 2) intoBuffer:MTL4BufferRangeMake(out.gpuAddress, 64) waitFence:nil updateFence:nil];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; uint64_t *v = out.contents; CHECK(v[0] != 0); CHECK(v[1] >= v[0]); if (bad) printf("counters: %llu %llu\n", v[0], v[1]);
+    NSData *d = [heap resolveCounterRange:NSMakeRange(0, 2)]; CHECK(d.length == 16 && !memcmp(d.bytes, v, 16));
+    return bad;
+}
+static int meshResidency(void) {   // the mesh case again with a residency set on the queue: the object and mesh stages take it
+    id<MTLBuffer> x = buf(256); NSError *e = nil; id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+    if (!rs) return -2;
+    [rs addAllocation:x]; [rs commit]; [queue addResidencySet:rs];
+    int r = meshCase(); [queue removeResidencySet:rs]; return r;
+}
+static int tileCase(void) {   // a tile pipeline is made (and not run): the device may have no tile shaders
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void tilek(device float *o [[buffer(0)]], ushort2 t [[thread_position_in_threadgroup]]) { o[t.x] = 1; }\n";
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; NSError *e = nil; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!l) { printf("tile library: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    MTL4TileRenderPipelineDescriptor *d = [MTL4TileRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"tilek"; d.tileFunctionDescriptor = f;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.threadgroupSizeMatchesTileSize = YES;
+    id p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!p) { printf("tile pipeline: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -3; }
+    return -1;
+}
+static int archiveCase(void) {
+    int bad = 0; NSError *e = nil;
+    CHECK([dev newArchiveWithURL:[NSURL fileURLWithPath:@"/nonexistent/none.mtlpsa"] error:&e] == nil);
+    id<MTL4Archive> a = [dev newArchiveWithURL:[NSURL fileURLWithPath:@"/etc/hosts"] error:&e];
+    CHECK(a != nil); MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
+    CHECK([a newComputePipelineStateWithDescriptor:d error:&e] == nil);
+    return run ? bad : -1;
+}
+static int accel(void) {   // a triangle structure and an instance structure over it, built through Metal 4; the compacted size comes back
+    if (!getenv("WEXM4_MESH")) return -3;
+    float tri[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0}; id<MTLBuffer> vb = [dev newBufferWithBytes:tri length:sizeof tri options:MTLResourceStorageModeShared];
+    MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+    g.vertexBuffer = MTL4BufferRangeMake(vb.gpuAddress, sizeof tri); g.vertexFormat = MTLAttributeFormatFloat3; g.vertexStride = 12; g.triangleCount = 1;
+    MTL4PrimitiveAccelerationStructureDescriptor *pd = [MTL4PrimitiveAccelerationStructureDescriptor new]; pd.geometryDescriptors = @[g];
+    MTLAccelerationStructureSizes z = [dev accelerationStructureSizesWithDescriptor:pd];
+    if (!z.accelerationStructureSize) { printf("accel: no size\n"); return -2; }
+    id<MTLAccelerationStructure> blas = [dev newAccelerationStructureWithSize:z.accelerationStructureSize];
+    id<MTLBuffer> scratch = buf(MAX(z.buildScratchBufferSize, 4096)), csize = buf(16); *(uint32_t *)csize.contents = 0;
+    MTLIndirectAccelerationStructureInstanceDescriptor inst; memset(&inst, 0, sizeof inst);
+    inst.transformationMatrix.columns[0] = (MTLPackedFloat3){{1, 0, 0}}; inst.transformationMatrix.columns[1] = (MTLPackedFloat3){{0, 1, 0}}; inst.transformationMatrix.columns[2] = (MTLPackedFloat3){{0, 0, 1}};
+    inst.mask = 0xff; inst.accelerationStructureID = blas.gpuResourceID;
+    id<MTLBuffer> ib = [dev newBufferWithBytes:&inst length:sizeof inst options:MTLResourceStorageModeShared];
+    MTL4InstanceAccelerationStructureDescriptor *td = [MTL4InstanceAccelerationStructureDescriptor new];
+    td.instanceDescriptorBuffer = MTL4BufferRangeMake(ib.gpuAddress, sizeof inst); td.instanceCount = 1; td.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+    MTLAccelerationStructureSizes tz = [dev accelerationStructureSizesWithDescriptor:td];
+    id<MTLAccelerationStructure> tlas = [dev newAccelerationStructureWithSize:tz.accelerationStructureSize];
+    id<MTLBuffer> scratch2 = buf(MAX(tz.buildScratchBufferSize, 4096));
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e buildAccelerationStructure:blas descriptor:pd scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress, scratch.length)];
+    [e buildAccelerationStructure:tlas descriptor:td scratchBuffer:MTL4BufferRangeMake(scratch2.gpuAddress, scratch2.length)];
+    [e writeCompactedAccelerationStructureSize:blas toBuffer:MTL4BufferRangeMake(csize.gpuAddress, 16)];
+    [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; CHECK(*(uint32_t *)csize.contents > 0); return bad;
+}
+
+static int idsInBuffer(void) {   // a texture and a sampler reached through ids the CPU wrote into a buffer, with no argument table for them
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:4 height:4 mipmapped:NO]; td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> tex = [dev newTextureWithDescriptor:td]; float px[4 * 4 * 4]; for (int i = 0; i < 16; i++) { px[i * 4] = 0.25f; px[i * 4 + 1] = 0.5f; px[i * 4 + 2] = 0.75f; px[i * 4 + 3] = 1.0f; }
+    [tex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:px bytesPerRow:64];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.supportArgumentBuffers = YES; id<MTLSamplerState> smp = [dev newSamplerStateWithDescriptor:sd];
+    id<MTLBuffer> args = buf(16), out = buf(64); memset(out.contents, 0, 64);
+    ((MTLResourceID *)args.contents)[0] = tex.gpuResourceID; ((MTLResourceID *)args.contents)[1] = smp.gpuResourceID;
+    NSError *e = nil; id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+    if (!rs) return -2;
+    [rs addAllocation:tex]; [rs commit]; [queue addResidencySet:rs];
+    id<MTL4ArgumentTable> t = table(); [t setAddress:args.gpuAddress atIndex:0]; [t setAddress:out.gpuAddress atIndex:1];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:pso(@"viaid")]; [en setArgumentTable:t]; [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [en endEncoding];
+    BOOL ok = finish(@[cb], nil); [queue removeResidencySet:rs];
+    if (!ok) return -2;
+    if (!run) return -1; float *o = out.contents; int bad = 0; CHECK(o[0] == 0.25f && o[1] == 0.5f && o[2] == 0.75f && o[3] == 1.0f); if (bad) printf("ids: got %g %g %g %g; ids %llx %llx\n", o[0], o[1], o[2], o[3], ((uint64_t *)args.contents)[0], ((uint64_t *)args.contents)[1]); return bad;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -296,13 +395,14 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!lib) { printf("library: %s\n", e.localizedDescription.UTF8String); return 2; }
     struct { const char *name; int (*fn)(void); } cases[] = {{"add", addCase}, {"copyfill", copyFill}, {"texture", textureCase}, {"sampler", samplerCase}, {"ordered", ordered},
         {"indirect", indirect}, {"residency", residency}, {"feedback", feedback},
-        {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase}};
+        {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase},
+        {"threads", threadsCase}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;
         int bad = cases[i].fn();
         if (bad == -1) printf("%-9s encoded and replayed, not executed\n", cases[i].name);
-        else if (bad == -3) printf("%-9s skipped: the mesh emulation is not in this process (BUNDLES= or SYSTEM=1)\n", cases[i].name);
+        else if (bad == -3) printf("%-9s skipped: not available here (mesh/RT emulation needs BUNDLES= or SYSTEM=1; a tile pipeline needs a device with tile shaders)\n", cases[i].name);
         else if (bad == -2) { printf("%-9s the GPU did not answer in 30 s (or setup failed)\n", cases[i].name); failed++; }
         else { printf("%-9s wrong %d\n", cases[i].name, bad); failed += bad != 0; }
         fflush(stdout);

@@ -88,6 +88,7 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
 - (id<MTLRenderCommandEncoder>)renderWith:(MTLRenderPassDescriptor *)pd {
     [self end];
     re = [cb renderCommandEncoderWithDescriptor:pd]; lastPipeline = nil;
+    LOG("render pass: colour %p depth %p", pd.colorAttachments[0].texture, pd.depthAttachment.texture);
     MTLRenderStages st = MTLRenderStageVertex | MTLRenderStageFragment;
     for (id<MTLResidencySet> s in sets) for (id<MTLAllocation> a in s.allAllocations) {
         if ([a conformsToProtocol:@protocol(MTLHeap)]) [re useHeap:(id<MTLHeap>)a stages:st];
@@ -124,7 +125,7 @@ typedef void (^Op)(WexM4Run *);
 - (uint64_t)allocatedSize { NSUInteger n = 0; @synchronized (self) { for (id<MTLAllocation> a in all) n += a.allocatedSize; } return n; }
 - (NSUInteger)allocationCount { @synchronized (self) { return all.count; } }
 - (NSArray<id<MTLAllocation>> *)allAllocations { @synchronized (self) { return all.array.copy; } }
-- (void)addAllocation:(id<MTLAllocation>)a { @synchronized (self) { [all addObject:a]; } }
+- (void)addAllocation:(id<MTLAllocation>)a { if (!a) return; @synchronized (self) { [all addObject:a]; } }
 - (void)addAllocations:(const id<MTLAllocation> __unsafe_unretained [])a count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self addAllocation:a[i]]; }
 - (void)removeAllocation:(id<MTLAllocation>)a { @synchronized (self) { [all removeObject:a]; } }
 - (void)removeAllocations:(const id<MTLAllocation> __unsafe_unretained [])a count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self removeAllocation:a[i]]; }
@@ -220,11 +221,11 @@ static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass);   // 
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)a { [ops removeAllObjects]; [sets removeAllObjects]; open = YES; }
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)a options:(MTL4CommandBufferOptions *)o { [self beginCommandBufferWithAllocator:a]; }
 - (void)endCommandBuffer { open = NO; }
-- (id<MTL4ComputeCommandEncoder>)computeCommandEncoder { return [[WexM4Encoder alloc] initOn:self]; }
+- (id<MTL4ComputeCommandEncoder>)computeCommandEncoder { LOG("computeCommandEncoder"); return [[WexM4Encoder alloc] initOn:self]; }
 - (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { return makeRender(self, d); }
 - (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d options:(MTL4RenderEncoderOptions)o { return makeRender(self, d); }
 - (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { unsupported("machine learning encoder"); return nil; }
-- (void)useResidencySet:(id<MTLResidencySet>)s { if (![sets containsObject:s]) [sets addObject:s]; }
+- (void)useResidencySet:(id<MTLResidencySet>)s { if (s && ![sets containsObject:s]) [sets addObject:s]; }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useResidencySet:s[i]]; }
 - (void)pushDebugGroup:(NSString *)s { [self record:^(WexM4Run *r) { [r->cb pushDebugGroup:s]; }]; }
 - (void)popDebugGroup { [self record:^(WexM4Run *r) { [r->cb popDebugGroup]; }]; }
@@ -572,7 +573,7 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 }
 - (void)dispatchThreadsPerTile:(MTLSize)t { [self add:^(id<MTLRenderCommandEncoder> e) { [e dispatchThreadsPerTile:t]; }]; }
 @end
-static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass) { return [[WexM4Render alloc] initOn:buffer pass:pass]; }
+static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass) { LOG("renderCommandEncoder"); return [[WexM4Render alloc] initOn:buffer pass:pass]; }
 
 // ---- queue -----------------------------------------------------------------------------------------------------------------
 static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL4_DRYRUN") != NULL; return on; }
@@ -600,6 +601,7 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
         run->cb = cb; run->sets = [sets arrayByAddingObjectsFromArray:w->sets];
         for (Op op in w->ops) op(run);
         [run end];
+        LOG("commit: command buffer %lu of %lu, %lu recorded operations", (unsigned long)i + 1, (unsigned long)n, (unsigned long)w->ops.count);
         BOOL last = i == n - 1;
         if (last && handlers.count) {
             dispatch_queue_t q = feedbackQueue ?: dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
@@ -608,6 +610,7 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
                 for (MTL4CommitFeedbackHandler h in handlers) dispatch_async(q, ^{ h(f); });
             }];
         }
+        if (getenv("WEXMETAL4_LOG")) [cb addCompletedHandler:^(id<MTLCommandBuffer> d) { if (d.error) fprintf(stderr, "wexmetal4: command buffer failed: %s\n", d.error.localizedDescription.UTF8String); }];
         if (!dryRun()) [cb commit];
     }
 }
@@ -616,9 +619,9 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
 - (void)waitForDrawable:(id<MTLDrawable>)d {}
 // the application presents the drawable itself afterwards; everything queued so far must be done by then
 - (void)signalDrawable:(id<MTLDrawable>)d { id<MTLCommandBuffer> cb = [inner commandBuffer]; if (dryRun()) return; [cb commit]; [cb waitUntilCompleted]; }
-- (void)addResidencySet:(id<MTLResidencySet>)s { @synchronized (sets) { if (![sets containsObject:s]) [sets addObject:s]; } }
+- (void)addResidencySet:(id<MTLResidencySet>)s { if (!s) { LOG("addResidencySet: nil ignored (layer.residencySet is nil on this driver)"); return; } @synchronized (sets) { if (![sets containsObject:s]) [sets addObject:s]; } }
 - (void)addResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self addResidencySet:s[i]]; }
-- (void)removeResidencySet:(id<MTLResidencySet>)s { @synchronized (sets) { [sets removeObject:s]; } }
+- (void)removeResidencySet:(id<MTLResidencySet>)s { if (!s) return; @synchronized (sets) { [sets removeObject:s]; } }
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self removeResidencySet:s[i]]; }
 - (void)updateTextureMappings:(id<MTLTexture>)t heap:(id<MTLHeap>)h operations:(const MTL4UpdateSparseTextureMappingOperation [])o count:(NSUInteger)n { unsupported("sparse textures"); }
 - (void)copyTextureMappingsFromTexture:(id<MTLTexture>)s toTexture:(id<MTLTexture>)d operations:(const MTL4CopySparseTextureMappingOperation [])o count:(NSUInteger)n { unsupported("sparse textures"); }
@@ -659,7 +662,7 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
     if ([d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) { MTL4RenderPipelineDescriptor *c = [(MTL4RenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return renderPipeline(device, c, dp, st, er); }; }
     else if ([d isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) { MTL4MeshRenderPipelineDescriptor *c = [(MTL4MeshRenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return meshPipeline(device, c, dp, st, er); }; }
     else { unsupported("tile pipelines"); if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:5 userInfo:@{NSLocalizedDescriptionKey: @"tile render pipelines are not emulated"}]; return nil; }
-    return [[WexM4Pipeline alloc] initWith:b error:e];
+    id made = [[WexM4Pipeline alloc] initWith:b error:e]; LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)l compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)d pipeline:(id<MTLRenderPipelineState>)p error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:(MTL4CompilerTaskOptions *)NULL error:e]; }
@@ -685,7 +688,7 @@ static id owned(id o) { if (o) CFRetain((__bridge CFTypeRef)o); return o; }
 static void trackBuffers(Class c, BOOL heap) {
     if (!c) return;
     SEL a = @selector(newBufferWithLength:options:);
-    __block IMP oa = swap(c, a, ^id(id self, NSUInteger n, MTLResourceOptions o) { id b = ((id (*)(id, SEL, NSUInteger, MTLResourceOptions))oa)(self, a, n, o); track(b); return b; });
+    __block IMP oa = swap(c, a, ^id(id self, NSUInteger n, MTLResourceOptions o) { LOG("newBuffer %lu bytes", (unsigned long)n); id b = ((id (*)(id, SEL, NSUInteger, MTLResourceOptions))oa)(self, a, n, o); track(b); return b; });
     if (heap) {
         SEL p = @selector(newBufferWithLength:options:offset:);
         __block IMP op = swap(c, p, ^id(id self, NSUInteger n, MTLResourceOptions o, NSUInteger off) { id b = ((id (*)(id, SEL, NSUInteger, MTLResourceOptions, NSUInteger))op)(self, p, n, o, off); track(b); return b; });
@@ -723,8 +726,8 @@ static BOOL metal4Wanted(void) {
     return NO;
 #endif
 }
-void wexMetal4Install(Class c);
-void wexMetal4Install(Class c) {
+extern "C" void wexMetal4Install(Class c);
+extern "C" void wexMetal4Install(Class c) {
     if (!metal4Wanted()) return;
     registryLock = [NSLock new];
     trackBuffers(c, NO);
@@ -732,15 +735,15 @@ void wexMetal4Install(Class c) {
     giveIds("MTLIGAccelTexture"); giveIds("MTLIGSampler");
     for (NSString *n in @[@"MTLIGAccelAccelerationStructure", @"MTLIGAccelIndirectCommandBuffer", @"MTLIGAccelVisibleFunctionTable", @"MTLIGAccelIntersectionFunctionTable"]) giveIds(n.UTF8String);
     SEL family = @selector(supportsFamily:);
-    __block IMP ofamily = swap(c, family, ^BOOL(id self, NSInteger f) { return f == 5002 || ((BOOL (*)(id, SEL, NSInteger))ofamily)(self, family, f); });
-    swap(c, @selector(newMTL4CommandQueue), ^id(id self) { return owned([[WexM4Queue alloc] initOn:self descriptor:[MTL4CommandQueueDescriptor new]]); });
-    swap(c, @selector(newMTL4CommandQueueWithDescriptor:error:), ^id(id self, MTL4CommandQueueDescriptor *d, NSError **e) { return owned([[WexM4Queue alloc] initOn:self descriptor:d]); });
-    swap(c, @selector(newCommandAllocator), ^id(id self) { return owned([[WexM4Allocator alloc] initOn:self label:nil]); });
-    swap(c, @selector(newCommandAllocatorWithDescriptor:error:), ^id(id self, MTL4CommandAllocatorDescriptor *d, NSError **e) { return owned([[WexM4Allocator alloc] initOn:self label:d.label]); });
-    swap(c, @selector(newCommandBuffer), ^id(id self) { return owned([[WexM4Buffer alloc] initOn:self]); });
-    swap(c, @selector(newArgumentTableWithDescriptor:error:), ^id(id self, MTL4ArgumentTableDescriptor *d, NSError **e) { return owned([[WexM4Table alloc] initOn:self descriptor:d]); });
-    swap(c, @selector(newCompilerWithDescriptor:error:), ^id(id self, MTL4CompilerDescriptor *d, NSError **e) { return owned([[WexM4Compiler alloc] initOn:self descriptor:d]); });
-    swap(c, @selector(newResidencySetWithDescriptor:error:), ^id(id self, MTLResidencySetDescriptor *d, NSError **e) { WexM4Residency *r = [[WexM4Residency alloc] initOn:self]; r.label = d.label; return owned(r); });
+    __block IMP ofamily = swap(c, family, ^BOOL(id self, NSInteger f) { if (f == 5002) LOG("supportsFamily(Metal4) asked"); return f == 5002 || ((BOOL (*)(id, SEL, NSInteger))ofamily)(self, family, f); });
+    swap(c, @selector(newMTL4CommandQueue), ^id(id self) { LOG("newMTL4CommandQueue");  return owned([[WexM4Queue alloc] initOn:self descriptor:[MTL4CommandQueueDescriptor new]]); });
+    swap(c, @selector(newMTL4CommandQueueWithDescriptor:error:), ^id(id self, MTL4CommandQueueDescriptor *d, NSError **e) { LOG("newMTL4CommandQueueWithDescriptor");  return owned([[WexM4Queue alloc] initOn:self descriptor:d]); });
+    swap(c, @selector(newCommandAllocator), ^id(id self) { LOG("newCommandAllocator");  return owned([[WexM4Allocator alloc] initOn:self label:nil]); });
+    swap(c, @selector(newCommandAllocatorWithDescriptor:error:), ^id(id self, MTL4CommandAllocatorDescriptor *d, NSError **e) { LOG("newCommandAllocatorWithDescriptor");  return owned([[WexM4Allocator alloc] initOn:self label:d.label]); });
+    swap(c, @selector(newCommandBuffer), ^id(id self) { LOG("newCommandBuffer");  return owned([[WexM4Buffer alloc] initOn:self]); });
+    swap(c, @selector(newArgumentTableWithDescriptor:error:), ^id(id self, MTL4ArgumentTableDescriptor *d, NSError **e) { LOG("newArgumentTable");  return owned([[WexM4Table alloc] initOn:self descriptor:d]); });
+    swap(c, @selector(newCompilerWithDescriptor:error:), ^id(id self, MTL4CompilerDescriptor *d, NSError **e) { LOG("newCompiler");  return owned([[WexM4Compiler alloc] initOn:self descriptor:d]); });
+    swap(c, @selector(newResidencySetWithDescriptor:error:), ^id(id self, MTLResidencySetDescriptor *d, NSError **e) { LOG("newResidencySet");  WexM4Residency *r = [[WexM4Residency alloc] initOn:self]; r.label = d.label; return owned(r); });
     // handlers given to a commit are kept here; the queue calls them
     Class options = objc_getClass("MTL4CommitOptions");
     SEL add = @selector(addFeedbackHandler:);

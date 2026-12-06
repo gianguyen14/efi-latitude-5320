@@ -1,6 +1,7 @@
 // Metal 4 compute through the Metal 3 emulation: each case builds Metal 4 objects, runs them and compares with the CPU.
 // Run with run.sh; without "run" the work is only encoded (nothing is committed to the GPU).
 #import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -144,15 +145,16 @@ static id<MTLTexture> target(MTLPixelFormat f, MTLTextureUsage u) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:64 height:64 mipmapped:NO];
     d.usage = u; d.storageMode = f == MTLPixelFormatDepth32Float ? MTLStorageModePrivate : MTLStorageModeShared; return [dev newTextureWithDescriptor:d];
 }
-static id<MTLRenderPipelineState> rpso(NSString *v) {
+static id<MTLRenderPipelineState> rpsoIn(NSString *v, MTLPixelFormat format, id<MTLLibrary> library, NSString *fragment) {
     MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
     MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
-    vf.name = v; vf.library = lib; ff.name = @"fflat"; ff.library = lib; d.vertexFunctionDescriptor = vf; d.fragmentFunctionDescriptor = ff;
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    vf.name = v; vf.library = library; ff.name = fragment; ff.library = library; d.vertexFunctionDescriptor = vf; d.fragmentFunctionDescriptor = ff;
+    d.colorAttachments[0].pixelFormat = format;
     NSError *e = nil; id<MTLRenderPipelineState> p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
     if (!p) { printf("render pipeline %s: %s\n", v.UTF8String, e.localizedDescription.UTF8String); exit(2); }
     return p;
 }
+static id<MTLRenderPipelineState> rpso(NSString *v) { return rpsoIn(v, MTLPixelFormatRGBA8Unorm, lib, @"fflat"); }
 static MTL4RenderPassDescriptor *pass(id<MTLTexture> c, id<MTLTexture> depth) {
     MTL4RenderPassDescriptor *p = [MTL4RenderPassDescriptor new];
     p.colorAttachments[0].texture = c; p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -230,6 +232,59 @@ static int renderThenCompute(void) {   // one command buffer: a render pass, the
     if (!run) return -1; int bad = 0; uint8_t *p = out.contents; for (int x = 0; x < 64; x++) bad += !(p[4 * x] == 0 && p[4 * x + 1] == 255); return bad;
 }
 
+// a mesh shader draw through a Metal 4 mesh pipeline (needs the mesh emulation: the driver copy, not just this test's hook)
+static NSString *const MESH = @
+"#include <metal_stdlib>\nusing namespace metal;\n"
+"struct MV { float4 p [[position]]; float4 c; };\n"
+"using M = metal::mesh<MV, void, 3, 1, topology::triangle>;\n"
+"[[mesh]] void mfull(M out, device const float4 *colour [[buffer(0)]], uint t [[thread_index_in_threadgroup]]) {\n"
+"    if (t != 0) return;\n"
+"    out.set_primitive_count(1); float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};\n"
+"    for (uint i = 0; i < 3; i++) { MV v; v.p = float4(p[i], 0.5, 1); v.c = colour[0]; out.set_vertex(i, v); out.set_index(i, i); }\n"
+"}\n"
+"fragment float4 mflat(MV v [[stage_in]]) { return v.c; }\n";
+static int meshCase(void) {
+    if (!getenv("WEXM4_MESH")) return -3;      // only where the mesh emulation is in the process (BUNDLES=, SYSTEM=1)
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = MESH; NSError *e = nil; id<MTLLibrary> ml = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!ml) { printf("mesh library: %s\n", e.localizedDescription.UTF8String); return -3; }
+    MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *mf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
+    mf.name = @"mfull"; mf.library = ml; ff.name = @"mflat"; ff.library = ml; d.meshFunctionDescriptor = mf; d.fragmentFunctionDescriptor = ff;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.maxTotalThreadsPerMeshThreadgroup = 32;
+    id<MTLRenderPipelineState> ps = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!ps) { printf("mesh pipeline: %s\n", e.localizedDescription.UTF8String); return -3; }
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget); id<MTLBuffer> c = vec4(1, 0, 1);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [en setRenderPipelineState:ps]; [en setArgumentTable:tab atStages:MTLRenderStageMesh | MTLRenderStageFragment];
+    [en drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 255 && p[1] == 0 && p[2] == 255; });
+}
+// what an app does to show a frame: a layer, its drawable, waitForDrawable, work, signalDrawable, present
+static int layerCase(void) {
+    CAMetalLayer *layer = [CAMetalLayer layer]; layer.device = dev; layer.pixelFormat = MTLPixelFormatBGRA8Unorm; layer.framebufferOnly = NO; layer.drawableSize = CGSizeMake(64, 64);
+    id<MTLResidencySet> lrs = layer.residencySet; printf("layer residency set: %s\n", lrs ? "yes" : "none"); [queue addResidencySet:lrs];      // nil on this driver, and apps (Apple's sample) pass it as it is
+    id<MTLBuffer> c = vec4(0, 1, 1), out = buf(64 * 64 * 4); memset(out.contents, 0, 64 * 64 * 4);
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:c.gpuAddress atIndex:0];
+    int bad = 0;
+    for (int frame = 0; frame < 5; frame++) {
+        id<CAMetalDrawable> dr = [layer nextDrawable];
+        if (!dr) { printf("no drawable\n"); return -2; }
+        [queue waitForDrawable:dr];
+        id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:pass(dr.texture, nil)];
+        [e setRenderPipelineState:rpsoIn(@"vfull", MTLPixelFormatBGRA8Unorm, lib, @"fflat")]; [e setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce copyFromTexture:dr.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:64 * 256]; [ce endEncoding];
+        if (!finish(@[cb], nil)) return -2;
+        [queue signalDrawable:dr]; [dr present];
+        if (!run) continue;
+        const uint8_t *p = out.contents; for (int i = 0; i < 64 * 64; i++) bad += !(p[4 * i] == 255 && p[4 * i + 1] == 255 && p[4 * i + 2] == 0);   // BGRA: cyan is B 255, G 255, R 0
+    }
+    return run ? bad : -1;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -241,12 +296,13 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (!lib) { printf("library: %s\n", e.localizedDescription.UTF8String); return 2; }
     struct { const char *name; int (*fn)(void); } cases[] = {{"add", addCase}, {"copyfill", copyFill}, {"texture", textureCase}, {"sampler", samplerCase}, {"ordered", ordered},
         {"indirect", indirect}, {"residency", residency}, {"feedback", feedback},
-        {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}};
+        {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;
         int bad = cases[i].fn();
         if (bad == -1) printf("%-9s encoded and replayed, not executed\n", cases[i].name);
+        else if (bad == -3) printf("%-9s skipped: the mesh emulation is not in this process (BUNDLES= or SYSTEM=1)\n", cases[i].name);
         else if (bad == -2) { printf("%-9s the GPU did not answer in 30 s (or setup failed)\n", cases[i].name); failed++; }
         else { printf("%-9s wrong %d\n", cases[i].name, bad); failed += bad != 0; }
         fflush(stdout);

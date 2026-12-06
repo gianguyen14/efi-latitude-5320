@@ -173,9 +173,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     printf("build encoded\n");
     NSError *err = nil;
+    id<MTLLibrary> others = nil;                     // SPLIT=1: the intersection functions come from a second library
 #ifdef PLAIN
     id<MTLLibrary> lib = [d newLibraryWithSource:[NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil] options:nil error:&err];
-    id<MTLLibrary> others = nil;                     // SPLIT=1: the intersection functions come from a second library
     NSString *fname = primgeo ? @"primgeo" : refit || compact ? @"many" : kind;
 #else
     NSData *bytes = [NSData dataWithContentsOfFile:@(argv[1])];

@@ -9,13 +9,13 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d /tmp/metal4.XXXXXX) || exit 1
 trap 'rm -rf "$out"' EXIT
-clang -fobjc-arc -O2 -Wall -framework Foundation -framework Metal "$here/check.m" -o "$out/check" || exit 1
+clang -fobjc-arc -O2 -Wall -framework Foundation -framework Metal -framework QuartzCore "$here/check.m" -o "$out/check" || exit 1
 case "${1:-}" in run) ;; *) export WEXMETAL4_DRYRUN=1 ;; esac
-[ -z "${SYSTEM:-}" ] || { WEXRT_METAL4=1 "$out/check" "$@"; exit; }
+[ -z "${SYSTEM:-}" ] || { WEXM4_MESH=1 WEXRT_METAL4=1 "$out/check" "$@"; exit; }
 if [ -n "${BUNDLES:-}" ]; then
     [ -d "$BUNDLES/WexRT/AppleIntelTGLGraphicsMTLDriver.bundle" ] || { echo "STOP: no copy in $BUNDLES (sh ../rt/bundle.sh $BUNDLES)"; exit 1; }
     clang -O2 -dynamiclib -framework CoreFoundation -framework IOKit "$here/../rt/redirect.c" -o "$out/redirect.dylib" || exit 1
-    WEXRT_METAL4=1 WEXPLUGIN="../..$(cd "$BUNDLES" && pwd)/WexRT/AppleIntelTGLGraphicsMTLDriver" DYLD_INSERT_LIBRARIES="$out/redirect.dylib" "$out/check" "$@"
+    WEXM4_MESH=1 WEXRT_METAL4=1 WEXPLUGIN="../..$(cd "$BUNDLES" && pwd)/WexRT/AppleIntelTGLGraphicsMTLDriver" DYLD_INSERT_LIBRARIES="$out/redirect.dylib" "$out/check" "$@"
     exit
 fi
 clang++ -std=c++17 -fobjc-arc -O2 -Wall -Wno-protocol -Wno-incomplete-implementation -Wno-property-attribute-mismatch -Wno-objc-protocol-property-synthesis -DWEXMETAL4TEST -dynamiclib -framework Foundation -framework Metal "$here/../rt/metal4.mm" -o "$out/metal4.dylib" || exit 1

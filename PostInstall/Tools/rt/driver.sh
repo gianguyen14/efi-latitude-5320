@@ -30,6 +30,7 @@ install)
     trap 'exit 1' HUP INT TERM
     lv || { echo "STOP: the library validation check failed"; exit 1; }
     sudo -u "$user" env SYSTEM=1 sh "$here/../mesh/run.sh" || { echo "STOP: the mesh check failed"; exit 1; }
+    sudo -u "$user" env SYSTEM=1 sh "$here/../metal4/run.sh" | tee /dev/stderr | grep -q "not executed" || { echo "STOP: the Metal 4 check failed"; exit 1; }
     sudo -u "$user" sh "$here/system.sh" many || { echo "STOP: the ray tracing check failed"; exit 1; }
     trap - EXIT
     echo "installed; the previous driver copy is $bundles/WexRT.beforemesh" ;;

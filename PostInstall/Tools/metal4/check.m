@@ -811,6 +811,47 @@ static int resolvePrivate(void) {   // two timestamps resolved into private memo
     if (!run) return -1; const uint64_t *v = out.contents; return v[0] && v[1] > v[0] && v[1] - v[0] < GPU_RATE ? 0 : 1;
 }
 
+// tensors: c[x, y, z] = 2 * a[x, y, z] + extents, a made by the device and filled by the CPU, c over a buffer with its own strides
+static int tensors(int boxed) {   // boxed: the two tensors are members of an argument buffer
+    if (!getenv("WEXM4_MESH")) return -3;
+    NSString *src = @"#include <metal_stdlib>\n#include <metal_tensor>\nusing namespace metal;\n"
+        "kernel void tens(tensor<device float, dextents<int, 3>> a [[buffer(0)]], tensor<device half, dextents<int, 3>> c [[buffer(1)]], uint3 p [[thread_position_in_grid]]) {\n"
+        "    c[int(p.x), int(p.y), int(p.z)] = half(2 * a[int(p.x), int(p.y), int(p.z)] + c.get_extent(0) + 100 * a.get_extent(2)); }\n"
+        "struct Two { tensor<device float, dextents<int, 3>> a; tensor<device half, dextents<int, 3>> c; };\n"
+        "kernel void boxed(const device Two &two [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
+        "    two.c[int(p.x), int(p.y), int(p.z)] = half(2 * two.a[int(p.x), int(p.y), int(p.z)] + two.c.get_extent(0) + 100 * two.a.get_extent(2)); }\n";
+    NSError *e = nil; id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e];
+    id<MTLComputePipelineState> p = l ? [dev newComputePipelineStateWithFunction:[l newFunctionWithName:boxed ? @"boxed" : @"tens"] error:&e] : nil;
+    if (!p) { printf("tensor: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    enum { X = 7, Y = 5, Z = 3, ROW = 8, PLANE = 48 };
+    NSInteger dim[3] = {X, Y, Z}, stride[3] = {1, ROW, PLANE}, packed[3] = {1, X, X * Y}, zero[3] = {0, 0, 0};
+    MTLTensorDescriptor *d = [MTLTensorDescriptor new]; d.dimensions = [[MTLTensorExtents alloc] initWithRank:3 values:dim];
+    d.dataType = MTLTensorDataTypeFloat32; d.usage = MTLTensorUsageCompute; d.storageMode = MTLStorageModeShared;
+    id<MTLTensor> a = [dev newTensorWithDescriptor:d error:&e];
+    id<MTLBuffer> out = buf(PLANE * Z * 2 + 32); memset(out.contents, 0, out.length);
+    d.dataType = MTLTensorDataTypeFloat16; d.strides = [[MTLTensorExtents alloc] initWithRank:3 values:stride];
+    id<MTLTensor> c = [out newTensorWithDescriptor:d offset:32 error:&e];
+    if (!a || !c) { printf("tensor: none made: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    float in[X * Y * Z]; for (int i = 0; i < X * Y * Z; i++) in[i] = i;
+    MTLTensorExtents *all = d.dimensions, *o = [[MTLTensorExtents alloc] initWithRank:3 values:zero], *s = [[MTLTensorExtents alloc] initWithRank:3 values:packed];
+    [a replaceSliceOrigin:o sliceDimensions:all withBytes:in strides:s];
+    id<MTL4ArgumentTable> t = table(); [t setResource:a.gpuResourceID atBufferIndex:0]; [t setResource:c.gpuResourceID atBufferIndex:1];
+    if (boxed) {
+        MTLResourceID two[2] = {a.gpuResourceID, c.gpuResourceID}; id<MTLBuffer> ab = bytes(two, sizeof two); [t setAddress:ab.gpuAddress atIndex:0];
+        id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&e];
+        [rs addAllocation:a]; [rs addAllocation:c]; [rs addAllocation:ab]; [rs commit]; [queue addResidencySet:rs];
+    }
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> x = [cb computeCommandEncoder];
+    [x setComputePipelineState:p]; [x setArgumentTable:t]; [x dispatchThreads:MTLSizeMake(X, Y, Z) threadsPerThreadgroup:MTLSizeMake(X, 1, 1)]; [x endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    __fp16 got[X * Y * Z]; [c getBytes:got strides:s fromSliceOrigin:o sliceDimensions:all];
+    int bad = 0; for (int i = 0; i < X * Y * Z; i++) bad += got[i] != (__fp16)(2 * i + X + 100 * Z);
+    return bad;
+}
+static int tensorCase(void) { return tensors(0); }
+static int tensorBoxed(void) { return tensors(1); }
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -829,7 +870,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"tileplain", tilePlain}, {"rtable", renderTable},
         {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone},
         {"newcalls", newCalls}, {"clock", clockRate},
-        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}};
+        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"tensor", tensorCase}, {"tensorbox", tensorBoxed}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

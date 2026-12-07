@@ -664,6 +664,32 @@ static NSData *written(V module, NSData *old) {
 }
 
 // the function's bitcode with Apple's ray tracing and the missing builtins linked in, or nil when it needs neither
+// ---- tensors (MSL <metal_tensor>), which the compiler does not know: the argument becomes a buffer holding the address
+// of the data, then 16 byte strides, then 16 extents (metal4.mm writes it), and the two builtins read it.
+static NSString *emulateTensors(NSString *text, NSString *what) {
+    NSMutableArray *extra = [NSMutableArray new];
+    NSString *t = @"%struct._tensor_t addrspace(1)*";
+    for (NSString *line in findall(text, @"^declare [^\\n]*_tensor[^\\n]*\\(%struct\\._tensor_t[^\\n]*\\n", M)) {
+        NSArray *m = search(line, @"^declare i8 addrspace\\(1\\)\\* @(air\\.get_data_pointer[\\w.]*_global_tensor\\.[\\w.]*?(i16|i32|i64)\\.global)\\(");
+        if (m) [extra addObject:[NSString stringWithFormat:
+            @"define internal i8 addrspace(1)* @%@(%@ %%t, i16 %%rank, i8* %%idx, i8 %%how) alwaysinline {\nentry:\n %%d = bitcast %@ %%t to i64 addrspace(1)*\n %%i = bitcast i8* %%idx to %@*\n"
+             " %%n = zext i16 %%rank to i64\n %%base = load i64, i64 addrspace(1)* %%d, align 8\n br label %%loop\nloop:\n %%k = phi i64 [ 0, %%entry ], [ %%k1, %%loop ]\n %%at = phi i64 [ %%base, %%entry ], [ %%at1, %%loop ]\n"
+             " %%ip = getelementptr %@, %@* %%i, i64 %%k\n %%v = load %@, %@* %%ip\n %%w = %@\n %%s = add i64 %%k, 1\n %%sp = getelementptr i64, i64 addrspace(1)* %%d, i64 %%s\n %%stride = load i64, i64 addrspace(1)* %%sp, align 8\n"
+             " %%by = mul i64 %%w, %%stride\n %%at1 = add i64 %%at, %%by\n %%k1 = add i64 %%k, 1\n %%more = icmp ult i64 %%k1, %%n\n br i1 %%more, label %%loop, label %%done\ndone:\n %%p = inttoptr i64 %%at1 to i8 addrspace(1)*\n ret i8 addrspace(1)* %%p\n}",
+            m[1], t, t, m[2], m[2], m[2], m[2], m[2], [m[2] isEqualToString:@"i64"] ? @"add i64 %v, 0" : [NSString stringWithFormat:@"sext %@ %%v to i64", m[2]]]];
+        else {
+            m = search(line, @"^declare (i16|i32|i64) @(air\\.get_extent_global_tensor\\.\\w+)\\(");
+            require(m, [NSString stringWithFormat:@"%@: tensor operation not emulated: %@", what, line]);
+            [extra addObject:[NSString stringWithFormat:
+                @"define internal %@ @%@(%@ %%t, i16 %%rank, i16 %%dim) alwaysinline {\n %%d = bitcast %@ %%t to i64 addrspace(1)*\n %%n = zext i16 %%dim to i64\n %%k = add i64 %%n, 17\n"
+                 " %%p = getelementptr i64, i64 addrspace(1)* %%d, i64 %%k\n %%v = load i64, i64 addrspace(1)* %%p, align 8\n %%r = %@\n ret %@ %%r\n}",
+                m[1], m[2], t, t, [m[1] isEqualToString:@"i64"] ? @"add i64 %v, 0" : [NSString stringWithFormat:@"trunc i64 %%v to %@", m[1]], m[1]]];
+        }
+        text = [text stringByReplacingOccurrencesOfString:line withString:@""];
+    }
+    return withDefinitions(asBuffers(text, @"tensor"), extra);
+}
+
 static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction *> *isect, NSArray<WexFunction *> *shown, NSMutableString *listing) {
     NSDictionary *mem = runtimeMembers();
     V ctx = job.context(), user = parseBitcode(ctx, old);
@@ -678,6 +704,8 @@ static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction 
         NSString *t = emulateVisible(job, irOf(user), shown, name);
         ctx = job.context(); user = parseIR(ctx, t, @"visible function table");
     }
+    bool tensors = has(irOf(user), @"%struct._tensor_t");
+    if (tensors) { NSString *t = emulateTensors(irOf(user), name); ctx = job.context(); user = parseIR(ctx, t, @"tensors"); }
     NSMutableArray<NSArray *> *ren = [NSMutableArray new]; NSMutableArray *needMembers = [NSMutableArray new];
     for (const Func &f : functions(user)) {
         NSString *n = f.name;
@@ -696,12 +724,13 @@ static NSData *lower(Job &job, NSData *old, NSString *name, NSArray<WexFunction 
     for (NSString *x in findall(builtins(), @"^define [^@\\n]*@(air\\.[\\w.]+)\\(", M)) missingNames[x] = @YES;
     NSMutableArray *missing = [NSMutableArray new];
     for (const Func &f : functions(user)) if (f.declaration && missingNames[f.name]) [missing addObject:f.name];
-    if (!ren.count && !missing.count && !table && !visible) return nil;
+    if (!ren.count && !missing.count && !table && !visible && !tensors) return nil;
     NSMutableArray *what = [NSMutableArray new];
     for (NSArray *r in ren) [what addObject:r[0]];
     [what addObjectsFromArray:missing];
     if (table) [what addObject:@"primitive data table store"];
     if (visible) [what addObject:@"visible function table"];
+    if (tensors) [what addObject:@"tensors"];
     [job.log appendFormat:@"%@ lowered ['%@']\n", name, join(what, @"', '")];
     for (NSArray *r in ren) {
         NSString *thunk = r[1], *neu = r[2]; NSArray *special = r[3];

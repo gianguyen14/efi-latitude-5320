@@ -9,7 +9,9 @@
 // maps, texture view pools, empty MTL4Archive.
 // Tile kernels: this device has no tile shaders, so imageblock tile kernels in source libraries are rewritten as compute
 // kernels over the attachments (see tileToCompute).
-// Not possible or not done on this driver and compiler: sparse resources (answered NO), tensors and machine learning, depth
+// Tensors: emulated for kernel arguments (and argument buffers) that read, write and ask for extents; no slicing in the
+// kernel, no 4 bit types, no tensor operations library, no machine learning encoder.
+// Not possible or not done on this driver and compiler: sparse resources (answered NO), machine learning, depth
 // bounds test (ignored), explicit tile layouts and multisampled imageblocks; the compiler crashes building moving curves
 // (also without Metal 4).
 // What stands in for what:
@@ -87,12 +89,14 @@ typedef void (^Op)(WexM4Run *);
     id<MTLCommandQueue> queue; id<MTLCounterSampleBuffer> sb; NSUInteger nsb;
 }
 @end
+static id<MTLBuffer> tensorInfo(id tensor);
 @implementation WexM4Run
 - (id<MTLComputeCommandEncoder>)compute {
     if (ce) return ce;
     [self endBlit]; [self endRender];
     ce = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-    for (id<MTLResidencySet> s in sets) for (id<MTLAllocation> a in s.allAllocations) {
+    for (id<MTLResidencySet> s in sets) for (__strong id<MTLAllocation> a in s.allAllocations) {
+        if (tensorInfo(a)) { [ce useResource:tensorInfo(a) usage:MTLResourceUsageRead]; a = [(id<MTLTensor>)a buffer]; }   // a tensor
         if ([a conformsToProtocol:@protocol(MTLHeap)]) [ce useHeap:(id<MTLHeap>)a];
         else if ([a conformsToProtocol:@protocol(MTLBuffer)] || [a conformsToProtocol:@protocol(MTLTexture)]) [ce useResource:(id<MTLResource>)a usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     }
@@ -108,7 +112,8 @@ typedef void (^Op)(WexM4Run *);
     re = [cb renderCommandEncoderWithDescriptor:pd]; lastPipeline = nil; if (!replaying) state = [NSMutableArray new];
     LOG("render pass: colour %p depth %p", pd.colorAttachments[0].texture, pd.depthAttachment.texture);
     MTLRenderStages st = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
-    for (id<MTLResidencySet> s in sets) for (id<MTLAllocation> a in s.allAllocations) {
+    for (id<MTLResidencySet> s in sets) for (__strong id<MTLAllocation> a in s.allAllocations) {
+        if (tensorInfo(a)) { [re useResource:tensorInfo(a) usage:MTLResourceUsageRead stages:st]; a = [(id<MTLTensor>)a buffer]; }
         if ([a conformsToProtocol:@protocol(MTLHeap)]) [re useHeap:(id<MTLHeap>)a stages:st];
         else if ([a conformsToProtocol:@protocol(MTLBuffer)] || [a conformsToProtocol:@protocol(MTLTexture)]) [re useResource:(id<MTLResource>)a usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:st];
     }
@@ -299,11 +304,12 @@ static id<MTLBuffer> slotBuffer(uint64_t a, NSUInteger *off, id *other) {
     if ([o conformsToProtocol:@protocol(MTLBuffer)]) return o;
     *other = o; return nil;
 }
+static char tensorData;   // on the buffer that describes a tensor: the one with its data
 static void apply(const Bindings &t, id<MTLComputeCommandEncoder> e) {
     for (unsigned i = 0; i < t.nb; i++) {
         if (!t.buffer[i]) continue;
         NSUInteger off = 0; id<MTLBuffer> b = bufferAt(t.buffer[i], &off);
-        if (b) { [e setBuffer:b offset:off atIndex:i]; continue; }
+        if (b) { [e setBuffer:b offset:off atIndex:i]; id<MTLBuffer> d = objc_getAssociatedObject(b, &tensorData); if (d) [e useResource:d usage:MTLResourceUsageRead | MTLResourceUsageWrite]; continue; }
         id o = objectFor(t.buffer[i]);
         if ([o conformsToProtocol:@protocol(MTLAccelerationStructure)]) [e setAccelerationStructure:o atBufferIndex:i];
         else if ([o conformsToProtocol:@protocol(MTLBuffer)]) [e setBuffer:o offset:0 atIndex:i];
@@ -1347,6 +1353,77 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
 @end
 
 // The methods replaced below are "new..." ones: their callers take ownership of the result (+1), a block returns +0.
+static id owned(id o);
+// ---- tensors: the driver makes none. One is a buffer for the data and a small one that says where and how big, which is
+// what a kernel really gets (wexlink.mm, emulateTensors). Its id is that second buffer's address.
+@interface WexTensor : NSObject { @public id<MTLDevice> dev; id<MTLBuffer> data, info; NSUInteger offset; MTLTensorExtents *dims, *strides; MTLTensorDataType type; MTLTensorUsage usage; }
+@property (copy) NSString *label; @end
+static NSUInteger tensorElement(MTLTensorDataType t) {
+    switch ((MTLDataType)t) {
+        case MTLDataTypeFloat: case MTLDataTypeInt: case MTLDataTypeUInt: return 4;
+        case MTLDataTypeHalf: case MTLDataTypeBFloat: case MTLDataTypeShort: case MTLDataTypeUShort: return 2;
+        case MTLDataTypeChar: case MTLDataTypeUChar: return 1;
+        default: return 0;   // 4 bit types
+    }
+}
+@implementation WexTensor
+- (id<MTLDevice>)device { return dev; }
+- (MTLResourceID)gpuResourceID { MTLResourceID r; uint64_t a = info.gpuAddress; memcpy(&r, &a, 8); return r; }
+- (id<MTLBuffer>)buffer { return data; }
+- (NSUInteger)bufferOffset { return offset; }
+- (MTLTensorExtents *)dimensions { return dims; }
+- (MTLTensorExtents *)strides { return strides; }
+- (MTLTensorDataType)dataType { return type; }
+- (MTLTensorUsage)usage { return usage; }
+- (MTLStorageMode)storageMode { return data.storageMode; }
+- (MTLCPUCacheMode)cpuCacheMode { return data.cpuCacheMode; }
+- (MTLHazardTrackingMode)hazardTrackingMode { return data.hazardTrackingMode; }
+- (MTLResourceOptions)resourceOptions { return data.resourceOptions; }
+- (NSUInteger)allocatedSize { return data.allocatedSize; }
+// element by element: a slice of the tensor on one side, packed by the caller's strides on the other
+- (void)copy:(char *)bytes strides:(MTLTensorExtents *)bs origin:(MTLTensorExtents *)o extents:(MTLTensorExtents *)n in:(BOOL)in {
+    NSUInteger e = tensorElement(type), rank = dims.rank;
+    if (data.storageMode == MTLStorageModePrivate) { unsupported("tensor bytes of private storage"); return; }
+    NSUInteger total = 1;
+    for (NSUInteger d = 0; d < rank; d++) { NSInteger v = [n extentAtDimensionIndex:d], at = [o extentAtDimensionIndex:d]; if (at < 0 || v < 0 || at + v > [dims extentAtDimensionIndex:d]) { unsupported("tensor slice out of range"); return; } total *= v; }
+    for (NSUInteger i = 0; i < total; i++) {
+        NSUInteger left = i, mine = 0, theirs = 0;
+        for (NSUInteger d = 0; d < rank; d++) { NSUInteger v = [n extentAtDimensionIndex:d], k = left % v; left /= v; mine += (k + [o extentAtDimensionIndex:d]) * [strides extentAtDimensionIndex:d]; theirs += k * [bs extentAtDimensionIndex:d]; }
+        char *a = (char *)data.contents + offset + mine * e, *b = bytes + theirs * e;
+        if (in) memcpy(a, b, e); else memcpy(b, a, e);
+    }
+}
+- (void)replaceSliceOrigin:(MTLTensorExtents *)o sliceDimensions:(MTLTensorExtents *)n withBytes:(const void *)b strides:(MTLTensorExtents *)s { [self copy:(char *)b strides:s origin:o extents:n in:YES]; }
+- (void)getBytes:(void *)b strides:(MTLTensorExtents *)s fromSliceOrigin:(MTLTensorExtents *)o sliceDimensions:(MTLTensorExtents *)n { [self copy:(char *)b strides:s origin:o extents:n in:NO]; }
+@end
+static id<MTLBuffer> tensorInfo(id tensor) { return [tensor isKindOfClass:WexTensor.class] ? ((WexTensor *)tensor)->info : nil; }
+// the strides (given, or packed with dimension 0 fastest) and the bytes they span; 0 when there is no such tensor
+static NSUInteger tensorLayout(MTLTensorDescriptor *d, MTLTensorExtents *__strong *out) {
+    NSUInteger rank = d.dimensions.rank, e = tensorElement(d.dataType), packed = 1, last = 0; NSInteger s[16];
+    if (!e || !rank || rank > 16) return 0;
+    for (NSUInteger i = 0; i < rank; i++) {
+        NSInteger n = [d.dimensions extentAtDimensionIndex:i]; if (n <= 0) return 0;
+        s[i] = d.strides ? [d.strides extentAtDimensionIndex:i] : (NSInteger)packed; packed *= n; last += (n - 1) * s[i];
+    }
+    if (out) *out = [[MTLTensorExtents alloc] initWithRank:rank values:s];
+    return (last + 1) * e;
+}
+static id newTensor(id<MTLDevice> dev, MTLTensorDescriptor *d, id<MTLBuffer> b, NSUInteger offset, NSError **error) {
+    MTLTensorExtents *s = nil; NSUInteger n = tensorLayout(d, &s);
+    if (n && !b) b = [dev newBufferWithLength:n options:d.storageMode << MTLResourceStorageModeShift];
+    if (!n || !b || offset + n > b.length) {
+        if (error) *error = [NSError errorWithDomain:@"MTLTensorDomain" code:1 userInfo:@{NSLocalizedDescriptionKey: @"tensor type, size or buffer not supported on this device"}];
+        return nil;
+    }
+    WexTensor *t = [WexTensor new]; t->dev = dev; t->data = b; t->offset = offset; t->type = d.dataType; t->usage = d.usage;
+    NSInteger v[16]; for (NSUInteger i = 0; i < s.rank; i++) v[i] = [d.dimensions extentAtDimensionIndex:i];
+    t->dims = [[MTLTensorExtents alloc] initWithRank:s.rank values:v]; t->strides = s;
+    uint64_t table[33] = {b.gpuAddress + offset};
+    for (NSUInteger i = 0; i < s.rank; i++) { table[1 + i] = [s extentAtDimensionIndex:i] * tensorElement(d.dataType); table[17 + i] = v[i]; }
+    t->info = [dev newBufferWithBytes:table length:sizeof table options:MTLResourceStorageModeShared];
+    objc_setAssociatedObject(t->info, &tensorData, b, OBJC_ASSOCIATION_RETAIN);
+    return t;
+}
 static id owned(id o) { if (o) CFRetain((__bridge CFTypeRef)o); return o; }
 // ---- hooks -----------------------------------------------------------------------------------------------------------------
 static void trackBuffers(Class c, BOOL heap) {
@@ -1459,6 +1536,9 @@ extern "C" void wexMetal4Install(Class c) {
     trackBuffers(c, NO);
     trackBuffers(objc_getClass("MTLIGAccelHeap"), YES);
     giveIds("MTLIGAccelTexture"); giveIds("MTLIGSampler");
+    swap(c, @selector(newTensorWithDescriptor:error:), ^id(id self, MTLTensorDescriptor *d, NSError **e) { return owned(newTensor(self, d, nil, 0, e)); });
+    swap(c, @selector(tensorSizeAndAlignWithDescriptor:), ^MTLSizeAndAlign(id self, MTLTensorDescriptor *d) { return (MTLSizeAndAlign){tensorLayout(d, NULL), 16}; });
+    swap(objc_getClass("MTLIGAccelBuffer"), @selector(newTensorWithDescriptor:offset:error:), ^id(id<MTLBuffer> self, MTLTensorDescriptor *d, NSUInteger o, NSError **e) { return owned(newTensor(self.device, d, self, o, e)); });
     for (NSString *n in @[@"MTLIGAccelAccelerationStructure", @"MTLIGAccelIndirectCommandBuffer", @"MTLIGAccelVisibleFunctionTable", @"MTLIGAccelIntersectionFunctionTable"]) giveIds(n.UTF8String);
     SEL family = @selector(supportsFamily:);
     __block IMP ofamily = swap(c, family, ^BOOL(id self, NSInteger f) { if (f == 5002) LOG("supportsFamily(Metal4) asked"); return f == 5002 || ((BOOL (*)(id, SEL, NSInteger))ofamily)(self, family, f); });

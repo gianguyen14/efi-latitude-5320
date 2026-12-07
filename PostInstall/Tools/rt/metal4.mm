@@ -747,11 +747,15 @@ static id<MTLFunction> function(MTL4FunctionDescriptor *d, NSError **e) {
 // ---- binary functions and linked functions (compute) -------------------------------------------------------------------------
 // There is no binary form here: a binary function is the function itself, given to the pipeline like a statically linked one,
 // and the ray tracing shim builds it into the kernel (rtshim.m). Render stages have no function pointers: nothing is added there.
-@interface WexM4Binary : NSObject <MTL4BinaryFunction> { @public id<MTLFunction> fn; NSString *name; } @end
+@interface WexM4Binary : NSObject <MTL4BinaryFunction> { @public id<MTLFunction> fn; NSString *name; id<MTLLibrary> from; } @end
 @implementation WexM4Binary
 - (NSString *)name { return name; }
 - (MTLFunctionType)functionType { return fn.functionType; }
 @end
+static id<MTLLibrary> libraryOf(MTL4FunctionDescriptor *d) {
+    if ([d isKindOfClass:[MTL4SpecializedFunctionDescriptor class]]) d = [(MTL4SpecializedFunctionDescriptor *)d functionDescriptor];
+    return [d isKindOfClass:[MTL4LibraryFunctionDescriptor class]] ? [(MTL4LibraryFunctionDescriptor *)d library] : nil;
+}
 static char namedKey;   // pipeline -> name -> function, for the handles Metal 4 asks for by name
 static void handles(id<MTLComputePipelineState> p, NSDictionary<NSString *, id<MTLFunction>> *named) {
     if (!p) return;
@@ -780,6 +784,7 @@ static void handles(id<MTLComputePipelineState> p, NSDictionary<NSString *, id<M
 typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLPixelFormat stencil, NSError **error);
 @interface WexM4Pipeline : NSObject <MTLRenderPipelineState> {
     id<MTLRenderPipelineState> first; PipelineBuilder build; NSMutableDictionary<NSNumber *, id> *variants; BOOL inherited; uint8_t used;
+    @public id<MTLLibrary> vlib, flib; NSMutableDictionary<NSString *, id<MTLFunction>> *vnamed, *fnamed;
 }
 - (instancetype)initWith:(PipelineBuilder)b error:(NSError **)e;
 - (void)outputs:(MTL4RenderPipelineColorAttachmentDescriptorArray *)c inherited:(BOOL)i;
@@ -814,6 +819,25 @@ typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLP
 }
 - (BOOL)inherited { return inherited; }
 - (uint8_t)used { return used; }
+// Function tables in render stages work for functions of the stage's own library only: they are linked into it when it is
+// loaded (rtshim.m). Anything else gets no handle.
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)n stage:(MTLRenderStages)st {
+    id<MTLFunction> f = (st == MTLRenderStageVertex ? vnamed : st == MTLRenderStageFragment ? fnamed : nil)[n];
+    return f ? [first functionHandleWithFunction:f stage:st] : nil;
+}
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)x stage:(MTLRenderStages)st {
+    WexM4Binary *b = (WexM4Binary *)x; id<MTLLibrary> l = st == MTLRenderStageVertex ? vlib : st == MTLRenderStageFragment ? flib : nil;
+    if (!l || b->from != l) { unsupported("render stage function from another library"); return nil; }
+    return [first functionHandleWithFunction:b->fn stage:st];
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)more error:(NSError **)e {
+    BOOL ok = !more.tileAdditionalBinaryFunctions.count && !more.objectAdditionalBinaryFunctions.count && !more.meshAdditionalBinaryFunctions.count;
+    for (WexM4Binary *b in more.vertexAdditionalBinaryFunctions) ok = ok && b->from == vlib;
+    for (WexM4Binary *b in more.fragmentAdditionalBinaryFunctions) ok = ok && b->from == flib;
+    if (ok) return (id<MTLRenderPipelineState>)self;   // they are in the stage already
+    if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:12 userInfo:@{NSLocalizedDescriptionKey: @"only vertex and fragment functions of the stage's own library can be added"}];
+    return nil;
+}
 - (id)forwardingTargetForSelector:(SEL)s { return first; }
 - (BOOL)respondsToSelector:(SEL)s { return [super respondsToSelector:s] || [first respondsToSelector:s]; }
 @end
@@ -1216,13 +1240,19 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
     else { unsupported("this kind of render pipeline"); if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:5 userInfo:@{NSLocalizedDescriptionKey: @"this kind of render pipeline is not emulated"}]; return nil; }
     WexM4Pipeline *made = [[WexM4Pipeline alloc] initWith:b error:e];
     MTL4RenderPipelineDescriptor *pr = (id)d;   // the mesh descriptor has the same two properties
-    [made outputs:pr.colorAttachments inherited:pr.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited]; LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
+    [made outputs:pr.colorAttachments inherited:pr.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited];
+    if (made && [d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+        made->vlib = libraryOf(pr.vertexFunctionDescriptor); made->flib = libraryOf(pr.fragmentFunctionDescriptor);
+        made->vnamed = [NSMutableDictionary new]; made->fnamed = [NSMutableDictionary new];
+        for (MTL4FunctionDescriptor *x in pr.vertexStaticLinkingDescriptor.functionDescriptors) { id<MTLFunction> g = libraryOf(x) == made->vlib ? function(x, nil) : nil; if (g) made->vnamed[g.name] = g; }
+        for (MTL4FunctionDescriptor *x in pr.fragmentStaticLinkingDescriptor.functionDescriptors) { id<MTLFunction> g = libraryOf(x) == made->flib ? function(x, nil) : nil; if (g) made->fnamed[g.name] = g; }
+    } LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)l compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)d pipeline:(id<MTLRenderPipelineState>)p error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:(MTL4CompilerTaskOptions *)NULL error:e]; }
 - (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e {
     id<MTLFunction> f = function(d.functionDescriptor, e); if (!f) return nil;
-    WexM4Binary *b = [WexM4Binary new]; b->fn = f; b->name = [d.name copy] ?: f.name; return b;
+    WexM4Binary *b = [WexM4Binary new]; b->fn = f; b->name = [d.name copy] ?: f.name; b->from = libraryOf(d.functionDescriptor); return b;
 }
 - (id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)d error:(NSError **)e { unsupported("machine learning pipelines"); if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:7 userInfo:@{NSLocalizedDescriptionKey: @"machine learning is not emulated"}]; return nil; }
 // the asynchronous forms: done before they return

@@ -669,6 +669,35 @@ static int tilePlain(void) {
     return bad + pixels(t, ^int(int x, int y, const uint8_t *p) { return x < 32 ? (p[0] == 0 && p[1] == 255) : (p[0] == 255 && p[1] == 0); });
 }
 
+// a fragment function table: two functions of the fragment shader's library, one given statically, one as a binary function
+static int renderTable(void) {
+    if (!getenv("WEXM4_MESH")) return -3;
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
+        "[[visible]] float4 red() { return float4(1, 0, 0, 1); }\n[[visible]] float4 green() { return float4(0, 1, 0, 1); }\n"
+        "vertex V vt(uint v [[vertex_id]]) { V o; o.p = float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0.5, 1); return o; }\n"
+        "fragment float4 ft(V v [[stage_in]], visible_function_table<float4()> t [[buffer(0)]]) { return t[v.p.x < 32 ? 0 : 1](); }\n";
+    NSError *e = nil; MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
+    MTL4LibraryFunctionDescriptor *(^fn)(NSString *) = ^(NSString *n) { MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.name = n; f.library = l; return f; };
+    MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+    d.vertexFunctionDescriptor = fn(@"vt"); d.fragmentFunctionDescriptor = fn(@"ft"); d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    MTL4StaticLinkingDescriptor *sl = [MTL4StaticLinkingDescriptor new]; sl.functionDescriptors = @[fn(@"red")]; d.fragmentStaticLinkingDescriptor = sl;
+    id<MTLRenderPipelineState> p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    MTL4BinaryFunctionDescriptor *bd = [MTL4BinaryFunctionDescriptor new]; bd.name = @"green"; bd.functionDescriptor = fn(@"green");
+    id<MTL4BinaryFunction> green = [compiler newBinaryFunctionWithDescriptor:bd compilerTaskOptions:nil error:&e];
+    if (!p || !green) { printf("rtable: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new]; td.functionCount = 2;
+    id<MTLVisibleFunctionTable> vt = [p newVisibleFunctionTableWithDescriptor:td stage:MTLRenderStageFragment];
+    id<MTLFunctionHandle> h0 = [p functionHandleWithName:@"red" stage:MTLRenderStageFragment], h1 = [p functionHandleWithBinaryFunction:green stage:MTLRenderStageFragment];
+    if (!vt || !h0 || !h1) { printf("rtable: table %p handles %p %p\n", vt, h0, h1); return -2; }
+    [vt setFunction:h0 atIndex:0]; [vt setFunction:h1 atIndex:1];
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget);
+    id<MTL4ArgumentTable> tab = table(); [tab setResource:vt.gpuResourceID atBufferIndex:0];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [en setRenderPipelineState:p]; [en setArgumentTable:tab atStages:MTLRenderStageFragment]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *q) { return x < 32 ? (q[0] == 255 && q[1] == 0) : (q[0] == 0 && q[1] == 255); });
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -684,7 +713,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer},
         {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase},
         {"linked", linkedStatic}, {"binary", linkedBinary}, {"addbinary", linkedAdded}, {"samelib", linkedOwn},
-        {"tileplain", tilePlain}};
+        {"tileplain", tilePlain}, {"rtable", renderTable}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

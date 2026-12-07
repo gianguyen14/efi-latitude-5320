@@ -5,6 +5,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "av1dec.h"
 #include "vtav1.h"
 
@@ -163,11 +164,9 @@ static OSStatus factory(FourCharCode codec, CFAllocatorRef a, CMBaseObjectRef *o
     return CMDerivedObjectCreate(a, &table, VTVideoDecoderGetClassID(), out);
 }
 
-OSStatus vtav1_register(const char *cdf_path) {
-    FILE *f = fopen(cdf_path, "rb");
-    size_t got = f ? fread(cdf, 1, sizeof cdf, f) : 0;
-    if (f) fclose(f);
-    if (got != sizeof cdf) return kVTParameterErr;
+OSStatus vtav1_register_tables(const uint8_t *tables, size_t size) {
+    if (size != sizeof cdf) return kVTParameterErr;
+    memcpy(cdf, tables, size);
     int rating = 500;
     CFNumberRef n = CFNumberCreate(0, kCFNumberIntType, &rating);
     const void *k[] = {CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"),
@@ -178,4 +177,12 @@ OSStatus vtav1_register(const char *cdf_path) {
     CFRelease(info);
     CFRelease(n);
     return err;
+}
+
+OSStatus vtav1_register(const char *cdf_path) {
+    uint8_t data[sizeof cdf];
+    FILE *f = fopen(cdf_path, "rb");
+    size_t got = f ? fread(data, 1, sizeof data, f) : 0;
+    if (f) fclose(f);
+    return vtav1_register_tables(data, got);
 }

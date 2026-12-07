@@ -681,9 +681,9 @@ const char *av1dec_start(Av1Dec **out, const uint8_t *cdf, const uint8_t *config
     size_t pos = 0;
     const char *why = 0;
     if (size && av1_next(&d->p, config, size, &pos) != AV1_OK) why = "bad configuration record";
-    else if (d->p.have_seq && (d->p.seq.film_grain || d->p.seq.bit_depth > 10 || d->p.seq.mono ||
+    else if (d->p.have_seq && (d->p.seq.film_grain || d->p.seq.superres || d->p.seq.bit_depth > 10 || d->p.seq.mono ||
                                !d->p.seq.sub_x || !d->p.seq.sub_y))
-        why = "only 8 or 10 bit 4:2:0 without film grain";
+        why = "only 8 or 10 bit 4:2:0 without film grain or superres";
     if (why) { free(d); return why; }
     jmp_buf env;
     if (setjmp(env)) { trap = 0; dead = 1; free(d); return trapped; }

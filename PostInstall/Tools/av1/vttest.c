@@ -1,6 +1,7 @@
 // Decodes an IVF file through VideoToolbox with the decoder of vtav1.c, registered in this process only.
 //   AV1_DRY=1 ./vttest file.ivf cdf.bin           everything but the GPU submissions (pictures are blank)
 //   ./vttest file.ivf cdf.bin out.yuv [samples]   writes the pictures as I420
+// With - for cdf.bin nothing is registered here: the decoder must come from the Metal driver copy (rt/bundle.sh).
 // AV1_TWIN=other.ivf decodes a second session at the same time, a sample of each in turn, into out.yuv.2.
 #include <VideoToolbox/VideoToolbox.h>
 #include <stdio.h>
@@ -8,6 +9,8 @@
 #include <string.h>
 #include "av1hdr.h"
 #include "vtav1.h"
+#include <unistd.h>
+extern void *MTLCreateSystemDefaultDevice(void);
 
 typedef struct {
     FILE *in, *out;
@@ -109,7 +112,12 @@ int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);                        // the log must survive a hang
     if (argc < 3 || (argc < 4 && !getenv("AV1_DRY"))) die("usage: vttest file.ivf cdf.bin out.yuv [samples], or AV1_DRY=1", 0);
     int limit = argc > 4 ? atoi(argv[4]) : 1 << 30, errors = 0;
-    OSStatus err = vtav1_register(argv[2]);
+    OSStatus err = noErr;
+    if (strcmp(argv[2], "-")) err = vtav1_register(argv[2]);
+    else {                          // what a browser does before it decodes: get a Metal device, which loads the driver
+        if (!MTLCreateSystemDefaultDevice()) die("no Metal device", 0);
+        usleep(500000);
+    }
     if (err) die("register", err);
     const char *twin = getenv("AV1_TWIN");
     char second[1024];

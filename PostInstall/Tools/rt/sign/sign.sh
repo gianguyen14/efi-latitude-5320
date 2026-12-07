@@ -1,5 +1,5 @@
 #!/bin/sh
-# Signs the two libraries a bundle.sh copy replaces with the chain ca.sh made, into a new directory.
+# Signs the libraries a bundle.sh copy replaces with the chain ca.sh made, into a new directory.
 #   sh sign.sh <dir given to bundle.sh> [signing directory]      writes <dir>-signed; asks for the key's passphrase
 # RCODESIGN: rcodesign 0.29.0 (default under ~/gpu-tools/dl-rcodesign)
 set -eu
@@ -16,7 +16,8 @@ tmp=$(mktemp -d /tmp/wexsign.XXXXXX); trap 'rm -rf "$tmp"' EXIT; trap 'exit 1' H
 (umask 077; "$openssl" pkey -in "$ca/leaf.key.enc" ${WEXCA_PASS:+-passin "$WEXCA_PASS"} -out "$tmp/leaf.key")
 mkdir "$to"; cp -R "$from/WexRT" "$to/WexRT"
 macos=$to/WexRT/AppleIntelTGLGraphicsMTLDriver.bundle/Contents/MacOS
-for f in impostor_xe.dylib impostor.dylib; do
+for f in impostor_xe.dylib impostor.dylib wexav1.dylib; do
+    [ -f "$macos/$f" ] || continue
     "$rcodesign" sign -C /dev/null --timestamp-url none --pem-file "$tmp/leaf.key" --pem-file "$ca/leaf.cert.pem" \
         --pem-file "$ca/intermediate.cert.pem" --pem-file "$ca/root.cert.pem" "$macos/$f" "$tmp/$f" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }
     "$rcodesign" verify "$tmp/$f" > "$tmp/log" 2>&1 || { cat "$tmp/log"; exit 1; }

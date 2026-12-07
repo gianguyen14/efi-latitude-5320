@@ -76,9 +76,12 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
 @synthesize label;
 - (id<MTLDevice>)device { return dev; }
 @end
+@class WexM4Run;
+typedef void (^Op)(WexM4Run *);
 @interface WexM4Run : NSObject {
 @public
     id<MTLCommandBuffer> cb; id<MTLComputeCommandEncoder> ce; id<MTLBlitCommandEncoder> be; id<MTLRenderCommandEncoder> re; NSArray *sets; id lastPipeline; NSMutableArray *stamps, *resolves; MTLRenderPassDescriptor *pass; NSMutableArray *state; BOOL replaying;
+    int breaksLeft; uint8_t at[8];   // the pass is cut into segments: how many cuts are still to come, which attachment each slot holds
     id<MTLCommandQueue> queue; id<MTLCounterSampleBuffer> sb; NSUInteger nsb;
 }
 @end
@@ -100,7 +103,7 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
 }
 - (id<MTLRenderCommandEncoder>)renderWith:(MTLRenderPassDescriptor *)pd {
     [self end];
-    re = [cb renderCommandEncoderWithDescriptor:pd]; lastPipeline = nil; pass = pd; if (!replaying) state = [NSMutableArray new];
+    re = [cb renderCommandEncoderWithDescriptor:pd]; lastPipeline = nil; if (!replaying) state = [NSMutableArray new];
     LOG("render pass: colour %p depth %p", pd.colorAttachments[0].texture, pd.depthAttachment.texture);
     MTLRenderStages st = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
     for (id<MTLResidencySet> s in sets) for (id<MTLAllocation> a in s.allAllocations) {
@@ -110,6 +113,32 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
     return re;
 }
 - (void)endRender { [re endEncoding]; re = nil; }
+// one segment of the pass: all of it must be kept when another follows, and loaded when one came before
+- (void)segment:(BOOL)first {
+    MTLRenderPassDescriptor *d = [pass copy];
+    for (int s = 0; s < 8; s++) {
+        MTLRenderPassColorAttachmentDescriptor *a = [pass.colorAttachments[at[s]] copy];
+        if (!first) a.loadAction = MTLLoadActionLoad;
+        if (breaksLeft > 0 && a.texture) a.storeAction = MTLStoreActionStore;
+        d.colorAttachments[s] = a;
+    }
+    MTLRenderPassDepthAttachmentDescriptor *z = [pass.depthAttachment copy]; MTLRenderPassStencilAttachmentDescriptor *st = [pass.stencilAttachment copy];
+    if (!first) { z.loadAction = MTLLoadActionLoad; st.loadAction = MTLLoadActionLoad; }
+    if (breaksLeft > 0) { if (z.texture) z.storeAction = MTLStoreActionStore; if (st.texture) st.storeAction = MTLStoreActionStore; }
+    d.depthAttachment = z; d.stencilAttachment = st;
+    [self renderWith:d];
+}
+- (void)beginPass:(MTLRenderPassDescriptor *)pd cuts:(int)n {
+    pass = [pd copy]; breaksLeft = n; for (int s = 0; s < 8; s++) at[s] = s;
+    [self segment:YES];
+}
+// the next segment, with what was set (viewport, scissor, states) since the pass began put back
+- (void)resume {
+    NSMutableArray *saved = state; breaksLeft--; replaying = YES;
+    [self segment:NO]; state = saved;
+    for (Op o in saved) o(self);
+    replaying = NO;
+}
 // everything encoded so far is run and finished: the GPU's results can be read. The rest goes into a new command buffer of the queue.
 - (void)sync {
     [self end];
@@ -139,7 +168,6 @@ static id objectFor(uint64_t resource) { @synchronized (registryLock) { auto i =
 - (void)endBlit { [be endEncoding]; be = nil; }
 - (void)end { [self endCompute]; [self endBlit]; [self endRender]; }
 @end
-typedef void (^Op)(WexM4Run *);
 
 @interface WexM4Task : NSObject <MTL4CompilerTask> { @public id<MTL4Compiler> owner; } @end
 @implementation WexM4Task
@@ -283,13 +311,33 @@ static void commonGeometry(MTLAccelerationStructureGeometryDescriptor *g, MTL4Ac
     NSUInteger off = 0; id<MTLBuffer> pb = rbuf(s.primitiveDataBuffer, &off);
     g.primitiveDataBuffer = pb; g.primitiveDataBufferOffset = off; g.primitiveDataStride = s.primitiveDataStride; g.primitiveDataElementSize = s.primitiveDataElementSize;
 }
+// the Metal 4 motion descriptors point at a table of ranges, one per keyframe
+static NSArray<MTLMotionKeyframeData *> *keyframes(MTL4BufferRange table, NSUInteger n) {
+    NSUInteger off = 0; id<MTLBuffer> t = rbuf(table, &off);
+    const MTL4BufferRange *r = t && t.storageMode != MTLStorageModePrivate ? (const MTL4BufferRange *)((const char *)t.contents + off) : NULL;
+    if (!r) unsupported("motion keyframe table the CPU cannot read");
+    NSMutableArray *list = [NSMutableArray new];
+    for (NSUInteger i = 0; i < n; i++) {
+        MTLMotionKeyframeData *k = [MTLMotionKeyframeData data];
+        if (r) { NSUInteger o = 0; k.buffer = rbuf(r[i], &o); k.offset = o; }
+        [list addObject:k];
+    }
+    return list;
+}
+#define TRIANGLES(o, t) o.vertexFormat = t.vertexFormat; o.vertexStride = t.vertexStride; o.indexBuffer = rbuf(t.indexBuffer, &off); o.indexBufferOffset = off; \
+    o.indexType = t.indexType; o.triangleCount = t.triangleCount; o.transformationMatrixBuffer = rbuf(t.transformationMatrixBuffer, &off); \
+    o.transformationMatrixBufferOffset = off; o.transformationMatrixLayout = t.transformationMatrixLayout
+#define CURVES(o, t) o.controlPointCount = t.controlPointCount; o.controlPointStride = t.controlPointStride; o.controlPointFormat = t.controlPointFormat; \
+    o.radiusFormat = t.radiusFormat; o.radiusStride = t.radiusStride; o.indexBuffer = rbuf(t.indexBuffer, &off); o.indexBufferOffset = off; o.indexType = t.indexType; \
+    o.segmentCount = t.segmentCount; o.segmentControlPointCount = t.segmentControlPointCount; o.curveType = t.curveType; o.curveBasis = t.curveBasis; o.curveEndCaps = t.curveEndCaps
 // fill = also read the instance buffer (needs the contents): sizes are asked without it
 static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4AccelerationStructureDescriptor *d, BOOL fill, id<MTLBuffer> *keep) {
     if ([d isKindOfClass:[MTL4PrimitiveAccelerationStructureDescriptor class]]) {
         MTL4PrimitiveAccelerationStructureDescriptor *s = (id)d;
-        if (s.motionKeyframeCount > 1) { unsupported("motion acceleration structures"); return nil; }
         MTLPrimitiveAccelerationStructureDescriptor *m = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
         NSMutableArray *list = [NSMutableArray new];
+        NSUInteger frames = MAX(s.motionKeyframeCount, 1);
+        if (frames > 1) { m.motionKeyframeCount = frames; m.motionStartTime = s.motionStartTime; m.motionEndTime = s.motionEndTime; m.motionStartBorderMode = s.motionStartBorderMode; m.motionEndBorderMode = s.motionEndBorderMode; }
         for (MTL4AccelerationStructureGeometryDescriptor *g in s.geometryDescriptors) {
             NSUInteger off = 0;
             if ([g isKindOfClass:[MTL4AccelerationStructureTriangleGeometryDescriptor class]]) {
@@ -304,35 +352,74 @@ static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4Acce
                 commonGeometry(o, g);
                 o.boundingBoxBuffer = rbuf(t.boundingBoxBuffer, &off); o.boundingBoxBufferOffset = off; o.boundingBoxStride = t.boundingBoxStride; o.boundingBoxCount = t.boundingBoxCount;
                 [list addObject:o];
-            } else { unsupported("curve and motion geometry"); return nil; }
+            } else if ([g isKindOfClass:[MTL4AccelerationStructureMotionTriangleGeometryDescriptor class]]) {
+                MTL4AccelerationStructureMotionTriangleGeometryDescriptor *t = (id)g; MTLAccelerationStructureMotionTriangleGeometryDescriptor *o = [MTLAccelerationStructureMotionTriangleGeometryDescriptor descriptor];
+                commonGeometry(o, g); o.vertexBuffers = keyframes(t.vertexBuffers, frames); TRIANGLES(o, t);
+                [list addObject:o];
+            } else if ([g isKindOfClass:[MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor class]]) {
+                MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *t = (id)g; MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor *o = [MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor descriptor];
+                commonGeometry(o, g); o.boundingBoxBuffers = keyframes(t.boundingBoxBuffers, frames); o.boundingBoxStride = t.boundingBoxStride; o.boundingBoxCount = t.boundingBoxCount;
+                [list addObject:o];
+            } else if ([g isKindOfClass:[MTL4AccelerationStructureCurveGeometryDescriptor class]]) {
+                MTL4AccelerationStructureCurveGeometryDescriptor *t = (id)g; MTLAccelerationStructureCurveGeometryDescriptor *o = [MTLAccelerationStructureCurveGeometryDescriptor descriptor];
+                commonGeometry(o, g); CURVES(o, t);
+                o.controlPointBuffer = rbuf(t.controlPointBuffer, &off); o.controlPointBufferOffset = off; o.radiusBuffer = rbuf(t.radiusBuffer, &off); o.radiusBufferOffset = off;
+                [list addObject:o];
+            } else if ([g isKindOfClass:[MTL4AccelerationStructureMotionCurveGeometryDescriptor class]]) {
+                MTL4AccelerationStructureMotionCurveGeometryDescriptor *t = (id)g; MTLAccelerationStructureMotionCurveGeometryDescriptor *o = [MTLAccelerationStructureMotionCurveGeometryDescriptor descriptor];
+                commonGeometry(o, g); CURVES(o, t);
+                o.controlPointBuffers = keyframes(t.controlPointBuffers, frames); o.radiusBuffers = keyframes(t.radiusBuffers, frames);
+                [list addObject:o];
+            } else { unsupported("this kind of geometry"); return nil; }
         }
         m.geometryDescriptors = list; m.usage = d.usage;
         return m;
     }
     if ([d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) {
         MTL4InstanceAccelerationStructureDescriptor *s = (id)d;
-        if (s.instanceDescriptorType != MTLAccelerationStructureInstanceDescriptorTypeIndirect) { unsupported("instance descriptor types other than indirect"); return nil; }
+        BOOL moving = s.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion;
+        if (!moving && s.instanceDescriptorType != MTLAccelerationStructureInstanceDescriptorTypeIndirect) { unsupported("instance descriptor types other than indirect"); return nil; }
         MTLInstanceAccelerationStructureDescriptor *m = [MTLInstanceAccelerationStructureDescriptor descriptor];
         m.instanceCount = s.instanceCount; m.usage = d.usage; m.instanceTransformationMatrixLayout = s.instanceTransformationMatrixLayout;
         m.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeUserID;
         m.instanceDescriptorStride = sizeof(MTLAccelerationStructureUserIDInstanceDescriptor);
+        if (moving) {
+            NSUInteger toff = 0; m.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeMotion; m.instanceDescriptorStride = sizeof(MTLAccelerationStructureMotionInstanceDescriptor);
+            m.motionTransformBuffer = rbuf(s.motionTransformBuffer, &toff); m.motionTransformBufferOffset = toff; m.motionTransformCount = s.motionTransformCount;
+            m.motionTransformType = s.motionTransformType; if (s.motionTransformStride) m.motionTransformStride = s.motionTransformStride;
+        }
         if (!fill) return m;
         NSUInteger off = 0; id<MTLBuffer> src = rbuf(s.instanceDescriptorBuffer, &off);
         if (!src || src.storageMode == MTLStorageModePrivate) { unsupported("instance buffer the CPU cannot read"); return nil; }
-        NSUInteger stride = s.instanceDescriptorStride ?: sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-        id<MTLBuffer> out = [dev newBufferWithLength:MAX(s.instanceCount, 1) * sizeof(MTLAccelerationStructureUserIDInstanceDescriptor) options:MTLResourceStorageModeShared];
+        NSUInteger stride = s.instanceDescriptorStride ?: (moving ? sizeof(MTLIndirectAccelerationStructureMotionInstanceDescriptor) : sizeof(MTLIndirectAccelerationStructureInstanceDescriptor));
+        id<MTLBuffer> out = [dev newBufferWithLength:MAX(s.instanceCount, 1) * m.instanceDescriptorStride options:MTLResourceStorageModeShared];
         NSMutableArray *list = [NSMutableArray new];
+        // the structure an id stands for becomes an index into the list
+        uint32_t (^index)(NSUInteger, uint64_t) = ^uint32_t(NSUInteger i, uint64_t id_) {
+            id as = objectFor(id_);
+            if (!as) { fprintf(stderr, "wexmetal4: instance %lu: unknown acceleration structure id 0x%llx\n", (unsigned long)i, id_); return 0; }
+            NSUInteger k = [list indexOfObjectIdenticalTo:as];
+            if (k == NSNotFound) { [list addObject:as]; k = list.count - 1; }
+            return (uint32_t)k;
+        };
         for (NSUInteger i = 0; i < s.instanceCount; i++) {
+            if (moving) {
+                const MTLIndirectAccelerationStructureMotionInstanceDescriptor *in = (const MTLIndirectAccelerationStructureMotionInstanceDescriptor *)((const char *)src.contents + off + i * stride);
+                MTLAccelerationStructureMotionInstanceDescriptor *o = (MTLAccelerationStructureMotionInstanceDescriptor *)out.contents + i;
+                memset(o, 0, sizeof *o);
+                o->options = in->options; o->mask = in->mask; o->intersectionFunctionTableOffset = in->intersectionFunctionTableOffset; o->userID = in->userID;
+                o->motionTransformsStartIndex = in->motionTransformsStartIndex; o->motionTransformsCount = in->motionTransformsCount;
+                o->motionStartBorderMode = in->motionStartBorderMode; o->motionEndBorderMode = in->motionEndBorderMode;
+                o->motionStartTime = in->motionStartTime; o->motionEndTime = in->motionEndTime;
+                o->accelerationStructureIndex = index(i, in->accelerationStructureID._impl);
+                continue;
+            }
             const MTLIndirectAccelerationStructureInstanceDescriptor *in = (const MTLIndirectAccelerationStructureInstanceDescriptor *)((const char *)src.contents + off + i * stride);
             MTLAccelerationStructureUserIDInstanceDescriptor *o = (MTLAccelerationStructureUserIDInstanceDescriptor *)out.contents + i;
             memset(o, 0, sizeof *o);
             o->transformationMatrix = in->transformationMatrix; o->options = in->options; o->mask = in->mask;
             o->intersectionFunctionTableOffset = in->intersectionFunctionTableOffset; o->userID = in->userID;
-            id as = objectFor(in->accelerationStructureID._impl);
-            if (!as) { fprintf(stderr, "wexmetal4: instance %lu: unknown acceleration structure id 0x%llx\n", (unsigned long)i, in->accelerationStructureID._impl); continue; }
-            NSUInteger k = [list indexOfObjectIdenticalTo:as];
-            if (k == NSNotFound) { [list addObject:as]; k = list.count - 1; }
-            o->accelerationStructureIndex = (uint32_t)k;
+            o->accelerationStructureIndex = index(i, in->accelerationStructureID._impl);
         }
         m.instanceDescriptorBuffer = out; m.instancedAccelerationStructures = list;
         if (keep) *keep = out;
@@ -419,14 +506,14 @@ static NSString *tileToCompute(NSString *src, NSString *name, NSMutableArray<NSN
 // dispatchThreadsPerTile: end the render pass (the attachments are stored), run the kernel over them, start the pass again
 // loading what is there, and put back what was set (viewport, scissor, states) since the pass began
 static void runTile(WexM4Run *r, WexM4TilePipeline *tp, MTLSize threads, const Bindings *tb) {
-    MTLRenderPassDescriptor *pd = r->pass; NSMutableArray *saved = r->state;
+    MTLRenderPassDescriptor *pd = r->pass;
     if (!pd) return;
     [r endRender];
     id<MTLCommandBuffer> cb = r->cb; NSMutableArray<id<MTLTexture>> *work = [NSMutableArray new], *real = [NSMutableArray new];
     for (NSNumber *n in tp->colors) {
         id<MTLTexture> x = pd.colorAttachments[n.integerValue].texture;
-        if (!x) { fprintf(stderr, "wexmetal4: tile function wants colour attachment %ld, the pass has none\n", (long)n.integerValue); return; }
-        if (x.sampleCount > 1) { unsupported("tile function over a multisampled attachment"); return; }
+        if (!x) { fprintf(stderr, "wexmetal4: tile function wants colour attachment %ld, the pass has none\n", (long)n.integerValue); work = nil; break; }
+        if (x.sampleCount > 1) { unsupported("tile function over a multisampled attachment"); work = nil; break; }
         id<MTLTexture> w = x;
         if (!(x.usage & MTLTextureUsageShaderWrite) || !(x.usage & MTLTextureUsageShaderRead)) {
             MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:x.pixelFormat width:x.width height:x.height mipmapped:NO];
@@ -435,6 +522,7 @@ static void runTile(WexM4Run *r, WexM4TilePipeline *tp, MTLSize threads, const B
         }
         [work addObject:w]; [real addObject:x];
     }
+    if (!work) { [r resume]; return; }
     id<MTLComputeCommandEncoder> e = [r compute];
     [e setComputePipelineState:tp->pso];
     if (tb) apply(*tb, e);
@@ -445,14 +533,7 @@ static void runTile(WexM4Run *r, WexM4TilePipeline *tp, MTLSize threads, const B
     for (NSUInteger i = 0; i < work.count; i++) if (work[i] != real[i]) [[r blit] copyFromTexture:work[i] toTexture:real[i]];
     [r endBlit];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)work; }];
-    MTLRenderPassDescriptor *again = [pd copy];
-    for (int i = 0; i < 8; i++) if (again.colorAttachments[i].texture) again.colorAttachments[i].loadAction = MTLLoadActionLoad;
-    if (again.depthAttachment.texture) again.depthAttachment.loadAction = MTLLoadActionLoad;
-    if (again.stencilAttachment.texture) again.stencilAttachment.loadAction = MTLLoadActionLoad;
-    r->replaying = YES;
-    [r renderWith:again]; r->pass = pd; r->state = saved;
-    for (Op o in saved) o(r);
-    r->replaying = NO;
+    [r resume];
 }
 
 @class WexM4Buffer, WexM4Render;
@@ -665,9 +746,12 @@ static id<MTLFunction> function(MTL4FunctionDescriptor *d, NSError **e) {
 // (and one without depth up front, so mistakes in the descriptor show at creation as they should).
 typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLPixelFormat stencil, NSError **error);
 @interface WexM4Pipeline : NSObject <MTLRenderPipelineState> {
-    id<MTLRenderPipelineState> first; PipelineBuilder build; NSMutableDictionary<NSNumber *, id> *variants;
+    id<MTLRenderPipelineState> first; PipelineBuilder build; NSMutableDictionary<NSNumber *, id> *variants; BOOL inherited; uint8_t used;
 }
 - (instancetype)initWith:(PipelineBuilder)b error:(NSError **)e;
+- (void)outputs:(MTL4RenderPipelineColorAttachmentDescriptorArray *)c inherited:(BOOL)i;
+- (BOOL)inherited;
+- (uint8_t)used;
 - (id<MTLRenderPipelineState>)forDepth:(MTLPixelFormat)d stencil:(MTLPixelFormat)s;
 @end
 @implementation WexM4Pipeline
@@ -692,6 +776,11 @@ typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLP
         return p;
     }
 }
+- (void)outputs:(MTL4RenderPipelineColorAttachmentDescriptorArray *)c inherited:(BOOL)i {
+    inherited = i; used = 0; for (int n = 0; n < 8; n++) if (c[n].pixelFormat != MTLPixelFormatInvalid) used |= 1 << n;
+}
+- (BOOL)inherited { return inherited; }
+- (uint8_t)used { return used; }
 - (id)forwardingTargetForSelector:(SEL)s { return first; }
 - (BOOL)respondsToSelector:(SEL)s { return [super respondsToSelector:s] || [first respondsToSelector:s]; }
 @end
@@ -792,8 +881,12 @@ static void applyStage(const Bindings &t, id<MTLRenderCommandEncoder> e, int sta
 struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 
 
+@interface WexM4Cuts : NSObject { @public int n; } @end
+@implementation WexM4Cuts
+@end
 @interface WexM4Render : NSObject <MTL4RenderCommandEncoder> {
     WexM4Buffer *owner; BOOL ended; MTLPixelFormat depthFormat, stencilFormat; id pipeline; WexM4Table *tables[STAGES];
+    uint8_t map[8], at[8]; WexM4Cuts *cuts;
 }
 @property (copy) NSString *label;
 - (instancetype)initOn:(WexM4Buffer *)o pass:(MTL4RenderPassDescriptor *)p;
@@ -805,7 +898,8 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
         owner = o;
         depthFormat = p.depthAttachment.texture.pixelFormat; stencilFormat = p.stencilAttachment.texture.pixelFormat;
         MTLRenderPassDescriptor *pd = convertPass(p);
-        [self op:^(WexM4Run *r) { [r renderWith:pd]; }];
+        WexM4Cuts *c = cuts = [WexM4Cuts new]; for (int i = 0; i < 8; i++) map[i] = at[i] = i;
+        [self op:^(WexM4Run *r) { [r beginPass:pd cuts:c->n]; }];
     }
     return self;
 }
@@ -829,12 +923,26 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 - (void)setArgumentTable:(id<MTL4ArgumentTable>)t atStages:(MTLRenderStages)st {
     for (int i = 0; i < STAGES; i++) if (st & (1u << i)) tables[i] = (WexM4Table *)t;
 }
-- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)m { unsupported("color attachment map"); }
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)m {
+    for (int i = 0; i < 8; i++) map[i] = m ? [m getPhysicalIndexForLogicalIndex:i] & 7 : i;
+}
+// Metal 3 here has no map: slot L of the pass is made to hold the attachment that output L goes to, cutting the pass when that changes
+- (void)arrangeFor:(id)p {
+    uint8_t want[8]; unsigned taken = 0, set = 0;
+    if ([p isKindOfClass:[WexM4Pipeline class]] && [(WexM4Pipeline *)p inherited])
+        for (int l = 0; l < 8; l++) if ([(WexM4Pipeline *)p used] & (1 << l)) { want[l] = map[l]; set |= 1 << l; taken |= 1 << map[l]; }
+    for (int l = 0; l < 8; l++) if (!(set & (1 << l)) && !(taken & (1 << l))) { want[l] = l; set |= 1 << l; taken |= 1 << l; }
+    for (int l = 0, f = 0; l < 8; l++) if (!(set & (1 << l))) { while (f < 7 && (taken & (1 << f))) f++; want[l] = f; taken |= 1 << f; }
+    if (!memcmp(want, at, 8)) return;
+    memcpy(at, want, 8); cuts->n++;
+    NSData *d = [NSData dataWithBytes:want length:8];
+    [self op:^(WexM4Run *r) { [r endRender]; memcpy(r->at, d.bytes, 8); [r resume]; }];
+}
 - (void)setViewport:(MTLViewport)v { [self stateOp:^(WexM4Run *r) { [r->re setViewport:v]; }]; }
 - (void)setViewports:(const MTLViewport [])v count:(NSUInteger)n { NSData *d = [NSData dataWithBytes:v length:n * sizeof(MTLViewport)]; [self stateOp:^(WexM4Run *r) { [r->re setViewports:(const MTLViewport *)d.bytes count:n]; }]; }
 - (void)setVertexAmplificationCount:(NSUInteger)n viewMappings:(const MTLVertexAmplificationViewMapping *)m {
     NSData *d = m ? [NSData dataWithBytes:m length:n * sizeof(MTLVertexAmplificationViewMapping)] : nil;
-    [self op:^(WexM4Run *r) { [r->re setVertexAmplificationCount:n viewMappings:(const MTLVertexAmplificationViewMapping *)d.bytes]; }];
+    [self stateOp:^(WexM4Run *r) { [r->re setVertexAmplificationCount:n viewMappings:(const MTLVertexAmplificationViewMapping *)d.bytes]; }];
 }
 - (void)setCullMode:(MTLCullMode)m { [self stateOp:^(WexM4Run *r) { [r->re setCullMode:m]; }]; }
 - (void)setDepthClipMode:(MTLDepthClipMode)m { [self stateOp:^(WexM4Run *r) { [r->re setDepthClipMode:m]; }]; }
@@ -848,9 +956,14 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 - (void)setStencilReferenceValue:(uint32_t)v { [self stateOp:^(WexM4Run *r) { [r->re setStencilReferenceValue:v]; }]; }
 - (void)setStencilFrontReferenceValue:(uint32_t)f backReferenceValue:(uint32_t)b { [self stateOp:^(WexM4Run *r) { [r->re setStencilFrontReferenceValue:f backReferenceValue:b]; }]; }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)m offset:(NSUInteger)o { [self stateOp:^(WexM4Run *r) { [r->re setVisibilityResultMode:m offset:o]; }]; }
-- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { [self op:^(WexM4Run *r) { [r->re setColorStoreAction:a atIndex:i]; }]; }
-- (void)setDepthStoreAction:(MTLStoreAction)a { [self op:^(WexM4Run *r) { [r->re setDepthStoreAction:a]; }]; }
-- (void)setStencilStoreAction:(MTLStoreAction)a { [self op:^(WexM4Run *r) { [r->re setStencilStoreAction:a]; }]; }
+- (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i {
+    [self op:^(WexM4Run *r) {
+        BOOL open = r->pass.colorAttachments[i].storeAction == MTLStoreActionUnknown; r->pass.colorAttachments[i].storeAction = a;
+        if (!r->breaksLeft && open) for (int s = 0; s < 8; s++) if (r->at[s] == i) [r->re setColorStoreAction:a atIndex:s];
+    }];
+}
+- (void)setDepthStoreAction:(MTLStoreAction)a { [self op:^(WexM4Run *r) { BOOL open = r->pass.depthAttachment.storeAction == MTLStoreActionUnknown; r->pass.depthAttachment.storeAction = a; if (!r->breaksLeft && open) [r->re setDepthStoreAction:a]; }]; }
+- (void)setStencilStoreAction:(MTLStoreAction)a { [self op:^(WexM4Run *r) { BOOL open = r->pass.stencilAttachment.storeAction == MTLStoreActionUnknown; r->pass.stencilAttachment.storeAction = a; if (!r->breaksLeft && open) [r->re setStencilStoreAction:a]; }]; }
 - (void)setFrontFacingWinding:(MTLWinding)w { [self stateOp:^(WexM4Run *r) { [r->re setFrontFacingWinding:w]; }]; }
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { [self stateOp:^(WexM4Run *r) { [r->re setObjectThreadgroupMemoryLength:l atIndex:i]; }]; }
 - (void)setThreadgroupMemoryLength:(NSUInteger)l offset:(NSUInteger)o atIndex:(NSUInteger)i { [self stateOp:^(WexM4Run *r) { [r->re setThreadgroupMemoryLength:l offset:o atIndex:i]; }]; }
@@ -860,6 +973,7 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 - (Op)draw:(void (^)(id<MTLRenderCommandEncoder>))call {
     id p = pipeline; MTLPixelFormat df = depthFormat, sf = stencilFormat;
     if (!p) { unsupported("draw without a pipeline"); return nil; }
+    if (![p isKindOfClass:[WexM4TilePipeline class]]) [self arrangeFor:p];
     StageTables t; memset(&t, 0, sizeof t);
     for (int i = 0; i < STAGES; i++) if (tables[i]) { t.b[i] = tables[i]->b; t.has[i] = YES; }
     return ^(WexM4Run *r) {
@@ -908,6 +1022,7 @@ struct StageTables { Bindings b[STAGES]; BOOL has[STAGES]; };
 - (void)dispatchThreadsPerTile:(MTLSize)t {
     id p = pipeline;
     if (![p isKindOfClass:[WexM4TilePipeline class]]) { [self add:^(id<MTLRenderCommandEncoder> e) { [e dispatchThreadsPerTile:t]; }]; return; }
+    cuts->n++;
     Bindings tb; BOOL has = tables[TILE] != nil; if (has) tb = tables[TILE]->b;
     [self op:^(WexM4Run *r) { runTile(r, p, t, has ? &tb : NULL); }];
 }
@@ -1046,7 +1161,9 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
         LOG("tile pipeline built as a compute kernel over %lu attachment(s)", (unsigned long)colors.count); return made;
     }
     else { unsupported("this kind of render pipeline"); if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:5 userInfo:@{NSLocalizedDescriptionKey: @"this kind of render pipeline is not emulated"}]; return nil; }
-    id made = [[WexM4Pipeline alloc] initWith:b error:e]; LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
+    WexM4Pipeline *made = [[WexM4Pipeline alloc] initWith:b error:e];
+    MTL4RenderPipelineDescriptor *pr = (id)d;   // the mesh descriptor has the same two properties
+    [made outputs:pr.colorAttachments inherited:pr.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited]; LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)l compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)d pipeline:(id<MTLRenderPipelineState>)p error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:(MTL4CompilerTaskOptions *)NULL error:e]; }
@@ -1138,6 +1255,8 @@ static BOOL metal4Wanted(void) {
 }
 extern "C" void wexMetal4Install(Class c);
 extern "C" void wexMetal4Install(Class c) {
+    // Metal throws "unrecognized selector" for this one on this driver; the answer is no, with or without Metal 4
+    class_replaceMethod(c, NSSelectorFromString(@"supportsPlacementSparse"), imp_implementationWithBlock(^BOOL(id self) { return NO; }), "c@:");
     if (!metal4Wanted()) return;
     registryLock = [NSLock new];
     trackBuffers(c, NO);

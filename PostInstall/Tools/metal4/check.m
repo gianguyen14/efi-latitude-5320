@@ -458,6 +458,145 @@ static int idsInBuffer(void) {   // a texture and a sampler reached through ids 
     if (!ok) return -2;
     if (!run) return -1; float *o = out.contents; int bad = 0; CHECK(o[0] == 0.25f && o[1] == 0.5f && o[2] == 0.75f && o[3] == 1.0f); if (bad) printf("ids: got %g %g %g %g; ids %llx %llx\n", o[0], o[1], o[2], o[3], ((uint64_t *)args.contents)[0], ((uint64_t *)args.contents)[1]); return bad;
 }
+static int sparseAsk(void) {   // the driver has no method for this question: it has to be answered, not thrown
+    @try { return [[(id)dev valueForKey:@"supportsPlacementSparse"] boolValue] ? 1 : 0; } @catch (NSException *x) { printf("sparse: %s\n", x.reason.UTF8String); return 1; }
+}
+static int tileDepth(void) {   // depth nobody asked to keep must still be there after the tile function cut the pass
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct Px { half4 c [[color(0)]]; };\n"
+        "kernel void tilek(imageblock<Px, imageblock_layout_implicit> blk, ushort2 tid [[thread_position_in_threadgroup]]) { threadgroup_imageblock Px *p = blk.data(tid); p->c = half4(p->c.g, p->c.r, p->c.b, p->c.a); }\n";
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; NSError *e = nil; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!l) return -3;
+    MTL4TileRenderPipelineDescriptor *d = [MTL4TileRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"tilek"; d.tileFunctionDescriptor = f;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.threadgroupSizeMatchesTileSize = YES;
+    id<MTLRenderPipelineState> tile = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!tile) return -3;
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite), z = target(MTLPixelFormatDepth32Float, MTLTextureUsageRenderTarget);
+    id<MTLBuffer> red = vec4(1, 0, 0), blue = vec4(0, 0, 1), near = buf(4), far = buf(4); *(float *)near.contents = 0.2f; *(float *)far.contents = 0.8f;
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> ds = [dev newDepthStencilStateWithDescriptor:dd]; id<MTL4ArgumentTable> tab = table(); id<MTLRenderPipelineState> draw = rpso(@"vz");
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, z)];
+    [en setRenderPipelineState:draw]; [en setDepthStencilState:ds]; [en setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [tab setAddress:red.gpuAddress atIndex:0]; [tab setAddress:near.gpuAddress atIndex:1]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en setRenderPipelineState:tile]; [en dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [en setRenderPipelineState:draw]; [tab setAddress:blue.gpuAddress atIndex:0]; [tab setAddress:far.gpuAddress atIndex:1]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *p) { return p[0] == 0 && p[1] == 255 && p[2] == 0; });
+}
+// outputs 0 and 1 swapped by the encoder's map for the left half, straight again for the right half; depth is kept across the cuts
+static int colourMap(void) {
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\nstruct O { float4 a [[color(0)]]; float4 b [[color(1)]]; };\n"
+        "vertex V vm(uint v [[vertex_id]], device const float *z [[buffer(0)]]) { V o; o.p = float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, z[0], 1); return o; }\n"
+        "fragment O fm(device const float4 *c [[buffer(1)]]) { O o; o.a = c[0]; o.b = c[1]; return o; }\n";
+    NSError *e = nil; MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
+    MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *vf = [MTL4LibraryFunctionDescriptor new], *ff = [MTL4LibraryFunctionDescriptor new];
+    vf.name = @"vm"; vf.library = l; ff.name = @"fm"; ff.library = l; d.vertexFunctionDescriptor = vf; d.fragmentFunctionDescriptor = ff;
+    d.colorAttachments[0].pixelFormat = d.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
+    id<MTLRenderPipelineState> p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!p) { printf("colormap: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    id<MTLTexture> a = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget), b = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget), z = target(MTLPixelFormatDepth32Float, MTLTextureUsageRenderTarget);
+    id<MTLBuffer> colours = buf(32), near = buf(4), far = buf(4); float *c = colours.contents; memset(c, 0, 32); c[0] = 1; c[3] = 1; c[5] = 1; c[7] = 1; *(float *)near.contents = 0.2f; *(float *)far.contents = 0.8f;
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionLess; dd.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> ds = [dev newDepthStencilStateWithDescriptor:dd];
+    MTL4RenderPassDescriptor *pd = pass(a, z); pd.supportColorAttachmentMapping = YES;
+    pd.colorAttachments[1].texture = b; pd.colorAttachments[1].loadAction = MTLLoadActionClear; pd.colorAttachments[1].storeAction = MTLStoreActionUnknown;
+    id<MTL4ArgumentTable> tab = table(); [tab setAddress:near.gpuAddress atIndex:0]; [tab setAddress:colours.gpuAddress atIndex:1];
+    MTLLogicalToPhysicalColorAttachmentMap *swap = [MTLLogicalToPhysicalColorAttachmentMap new]; [swap setPhysicalIndex:1 forLogicalIndex:0]; [swap setPhysicalIndex:0 forLogicalIndex:1];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pd];
+    [en setRenderPipelineState:p]; [en setDepthStencilState:ds]; [en setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [en setColorAttachmentMap:swap]; [en setScissorRect:(MTLScissorRect){0, 0, 32, 64}]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en setColorAttachmentMap:nil]; [en setScissorRect:(MTLScissorRect){32, 0, 32, 64}]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    // farther, everywhere, swapped: the depth of the first two draws must still hide it
+    [en setColorAttachmentMap:swap]; [en setScissorRect:(MTLScissorRect){0, 0, 64, 64}]; [tab setAddress:far.gpuAddress atIndex:0]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en setColorStoreAction:MTLStoreActionStore atIndex:1]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    return pixels(a, ^int(int x, int y, const uint8_t *q) { return x < 32 ? (q[0] == 0 && q[1] == 255) : (q[0] == 255 && q[1] == 0); })
+         + pixels(b, ^int(int x, int y, const uint8_t *q) { return x < 32 ? (q[0] == 255 && q[1] == 0) : (q[0] == 0 && q[1] == 255); });
+}
+// ---- curves and motion, built through Metal 4 and traced -------------------------------------------------------------------
+static NSString *const MOVING = @"#include <metal_stdlib>\n#include <metal_raytracing>\nusing namespace metal; using namespace raytracing;\n"
+"struct Ray { float4 o, d; };\n"
+"kernel void tmotion(acceleration_structure<primitive_motion> a [[buffer(0)]], const device Ray *r [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+"    intersector<triangle_data, primitive_motion> x; auto h = x.intersect(ray(r[i].o.xyz, r[i].d.xyz, 0.0, 100.0), a, r[i].o.w); out[i] = h.type == intersection_type::none ? -1.0f : h.distance; }\n"
+"kernel void tinst(acceleration_structure<instancing, instance_motion> a [[buffer(0)]], const device Ray *r [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+"    intersector<triangle_data, instancing, instance_motion> x; auto h = x.intersect(ray(r[i].o.xyz, r[i].d.xyz, 0.0, 100.0), a, r[i].o.w); out[i] = h.type == intersection_type::none ? -1.0f : h.distance; }\n"
+"kernel void tcurve(primitive_acceleration_structure a [[buffer(0)]], const device Ray *r [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
+"    intersector<curve_data> x; x.assume_geometry_type(geometry_type::curve); auto h = x.intersect(ray(r[i].o.xyz, r[i].d.xyz, 0.0, 100.0), a); out[i] = h.type == intersection_type::none ? -1.0f : h.distance; }\n";
+static MTL4BufferRange range(id<MTLBuffer> b) { return MTL4BufferRangeMake(b.gpuAddress, b.length); }
+static id<MTLBuffer> bytes(const void *p, NSUInteger n) { return [dev newBufferWithBytes:p length:n options:MTLResourceStorageModeShared]; }
+static id<MTLAccelerationStructure> made(MTL4AccelerationStructureDescriptor *d, id<MTL4ComputeCommandEncoder> e, NSMutableArray *keep) {
+    MTLAccelerationStructureSizes z = [dev accelerationStructureSizesWithDescriptor:d];
+    if (!z.accelerationStructureSize) { printf("no acceleration structure size\n"); exit(2); }
+    id<MTLAccelerationStructure> a = [dev newAccelerationStructureWithSize:z.accelerationStructureSize]; id<MTLBuffer> s = buf(MAX(z.buildScratchBufferSize, 4096)); [keep addObject:s];
+    [e buildAccelerationStructure:a descriptor:d scratchBuffer:range(s)]; return a;
+}
+// kind 0: a triangle whose vertices move 2 to the right; 1: a still triangle in an instance that moves; 2: a straight round curve
+static int traced(int kind) {
+    if (!getenv("WEXM4_MESH")) return -3;
+    float tri[18] = {0, 0, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 3, 0, 0, 2, 1, 0};
+    id<MTLBuffer> k0 = bytes(tri, 36), k1 = bytes(tri + 9, 36); NSMutableArray *keep = [NSMutableArray new];
+    MTL4PrimitiveAccelerationStructureDescriptor *pd = [MTL4PrimitiveAccelerationStructureDescriptor new];
+    if (kind == 0) {
+        MTL4BufferRange frames[2] = {range(k0), range(k1)}; id<MTLBuffer> table_ = bytes(frames, sizeof frames); [keep addObject:table_];
+        MTL4AccelerationStructureMotionTriangleGeometryDescriptor *g = [MTL4AccelerationStructureMotionTriangleGeometryDescriptor new];
+        g.vertexBuffers = range(table_); g.vertexFormat = MTLAttributeFormatFloat3; g.vertexStride = 12; g.triangleCount = 1;
+        pd.geometryDescriptors = @[g]; pd.motionKeyframeCount = 2; pd.motionStartTime = 0; pd.motionEndTime = 1;
+    } else if (kind == 1) {
+        MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
+        g.vertexBuffer = range(k0); g.vertexFormat = MTLAttributeFormatFloat3; g.vertexStride = 12; g.triangleCount = 1; pd.geometryDescriptors = @[g];
+    } else {
+        float cp[6] = {0, 0.5f, 0, 1, 0.5f, 0}, radius[2] = {0.2f, 0.2f}; uint32_t first = 0;
+        id<MTLBuffer> c = bytes(cp, sizeof cp), r = bytes(radius, sizeof radius), ix = bytes(&first, 4); [keep addObjectsFromArray:@[c, r, ix]];
+        MTL4AccelerationStructureCurveGeometryDescriptor *g = [MTL4AccelerationStructureCurveGeometryDescriptor new];
+        g.controlPointBuffer = range(c); g.controlPointCount = 2; g.controlPointStride = 12; g.controlPointFormat = MTLAttributeFormatFloat3;
+        g.radiusBuffer = range(r); g.radiusStride = 4; g.radiusFormat = MTLAttributeFormatFloat; g.indexBuffer = range(ix); g.indexType = MTLIndexTypeUInt32;
+        g.segmentCount = 1; g.segmentControlPointCount = 2; g.curveType = MTLCurveTypeRound; g.curveBasis = MTLCurveBasisLinear; g.curveEndCaps = MTLCurveEndCapsSphere;
+        pd.geometryDescriptors = @[g];
+    }
+    const int NX = 32, NY = 8, N = NX * NY * 3; id<MTLBuffer> rays = buf(N * 32), out = buf(N * 4); float *rp = rays.contents; memset(out.contents, 0, N * 4);
+    for (int i = 0; i < N; i++) { float *r = rp + i * 8; memset(r, 0, 32); r[0] = -0.2f + 3.4f * (i % NX + 0.5f) / NX; r[1] = -0.2f + 1.4f * (i / NX % NY + 0.5f) / NY; r[2] = -1; r[3] = kind == 2 ? 0 : 0.5f * (i / (NX * NY)); r[6] = 1; }
+    NSError *err = nil; id<MTLLibrary> tl = [dev newLibraryWithSource:MOVING options:nil error:&err];
+    NSString *kernel = kind == 0 ? @"tmotion" : kind == 1 ? @"tinst" : @"tcurve";
+    id<MTLComputePipelineState> tp = tl ? [dev newComputePipelineStateWithFunction:[tl newFunctionWithName:kernel] error:&err] : nil;
+    if (!tp) { printf("%s: %s\n", kernel.UTF8String, err.localizedDescription.UTF8String ?: "nil"); return -2; }
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
+    id<MTLAccelerationStructure> top = made(pd, e, keep);
+    if (kind == 1) {
+        float moves[24] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 0, 0}; id<MTLBuffer> mt = bytes(moves, sizeof moves);
+        MTLIndirectAccelerationStructureMotionInstanceDescriptor in; memset(&in, 0, sizeof in); in.mask = 0xff; in.accelerationStructureID = top.gpuResourceID; in.motionTransformsCount = 2; in.motionEndTime = 1;
+        id<MTLBuffer> ib = bytes(&in, sizeof in); [keep addObjectsFromArray:@[mt, ib, top]];
+        MTL4InstanceAccelerationStructureDescriptor *td = [MTL4InstanceAccelerationStructureDescriptor new];
+        td.instanceDescriptorBuffer = range(ib); td.instanceCount = 1; td.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion;
+        td.motionTransformBuffer = range(mt); td.motionTransformCount = 2;
+        top = made(td, e, keep);
+    }
+    id<MTL4ArgumentTable> t = table(); [t setResource:top.gpuResourceID atBufferIndex:0]; [t setAddress:rays.gpuAddress atIndex:1]; [t setAddress:out.gpuAddress atIndex:2];
+    [e setComputePipelineState:tp]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [e endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    int bad = 0, hits = 0; const float *got = out.contents;
+    for (int i = 0; i < N; i++) {
+        float *r = rp + i * 8, x = r[0], y = r[1], want = -1;
+        if (kind < 2) {
+            float lx = x - 2 * r[3];
+            if (fabsf(lx) < .01f || fabsf(y) < .01f || fabsf(lx + y - 1) < .01f) continue;
+            if (lx >= 0 && y >= 0 && lx + y <= 1) want = 1;
+        } else {
+            float near = fminf(fmaxf(x, 0), 1), off = hypotf(x - near, y - 0.5f);
+            if (fabsf(off - 0.2f) < .01f) continue;
+            if (off < 0.2f) want = 1 - sqrtf(0.04f - off * off);
+        }
+        hits += want >= 0; if (want < 0 ? got[i] >= 0 : fabsf(got[i] - want) > 2e-3f) bad++;
+    }
+    return hits ? bad : -2;
+}
+static int motionTri(void) { return traced(0); }
+static int motionInst(void) { return traced(1); }
+static int curveCase(void) { return traced(2); }
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -470,7 +609,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     struct { const char *name; int (*fn)(void); } cases[] = {{"add", addCase}, {"copyfill", copyFill}, {"texture", textureCase}, {"sampler", samplerCase}, {"ordered", ordered},
         {"indirect", indirect}, {"residency", residency}, {"feedback", feedback},
         {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase},
-        {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer}};
+        {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer},
+        {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

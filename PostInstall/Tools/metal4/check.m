@@ -536,6 +536,9 @@ static NSString *const MOVING = @"#include <metal_stdlib>\n#include <metal_raytr
 "    intersector<triangle_data, instancing, instance_motion> x; auto h = x.intersect(ray(r[i].o.xyz, r[i].d.xyz, 0.0, 100.0), a, r[i].o.w); out[i] = h.type == intersection_type::none ? -1.0f : h.distance; }\n"
 "kernel void tcurve(primitive_acceleration_structure a [[buffer(0)]], const device Ray *r [[buffer(1)]], device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
 "    intersector<curve_data> x; x.assume_geometry_type(geometry_type::curve); auto h = x.intersect(ray(r[i].o.xyz, r[i].d.xyz, 0.0, 100.0), a); out[i] = h.type == intersection_type::none ? -1.0f : h.distance; }\n"
+"[[intersection(triangle, triangle_data, primitive_motion)]] bool movingtri(float2 bc [[barycentric_coord]], float time [[time]]) { return time < 0.75 && bc.x >= 0; }\n"
+"kernel void tmtri(acceleration_structure<primitive_motion> a [[buffer(0)]], const device Ray *r [[buffer(1)]], device float *out [[buffer(2)]], intersection_function_table<triangle_data, primitive_motion> f [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+"    intersector<triangle_data, primitive_motion> x; auto h = x.intersect(ray(r[i].o.xyz, r[i].d.xyz, 0.0, 100.0), a, r[i].o.w, f); out[i] = h.type == intersection_type::none ? -1.0f : h.distance; }\n"
 "struct Hit { bool accept [[accept_intersection]]; float distance [[distance]]; };\n"
 "[[intersection(bounding_box, primitive_motion)]] Hit movingbox(float3 o [[origin]], float3 d [[direction]], float time [[time]]) {\n"
 "    float t = -o.z / d.z; float3 p = o + d * t; float x = p.x - 2 * time; return {x >= 0 && x <= 1 && p.y >= 0 && p.y <= 1, t}; }\n"
@@ -556,11 +559,11 @@ static int traced(int kind) {
     id<MTLBuffer> k0 = bytes(tri, 36), k1 = bytes(tri + 9, 36); NSMutableArray *keep = [NSMutableArray new];
     MTL4PrimitiveAccelerationStructureDescriptor *pd = [MTL4PrimitiveAccelerationStructureDescriptor new];
     id<MTLBuffer> staged = nil, target_ = nil;
-    if (kind == 0 || kind == 3) {
+    if (kind == 0 || kind == 3 || kind == 5) {
         MTL4BufferRange frames[2] = {range(k0), range(k1)}; id<MTLBuffer> table_ = bytes(frames, sizeof frames); [keep addObject:table_];
         if (kind == 3) { staged = table_; table_ = [dev newBufferWithLength:sizeof frames options:MTLResourceStorageModePrivate]; [keep addObject:table_]; target_ = table_; }
         MTL4AccelerationStructureMotionTriangleGeometryDescriptor *g = [MTL4AccelerationStructureMotionTriangleGeometryDescriptor new];
-        g.vertexBuffers = range(table_); g.vertexFormat = MTLAttributeFormatFloat3; g.vertexStride = 12; g.triangleCount = 1;
+        g.vertexBuffers = range(table_); g.vertexFormat = MTLAttributeFormatFloat3; g.vertexStride = 12; g.triangleCount = 1; g.opaque = kind != 5;
         pd.geometryDescriptors = @[g]; pd.motionKeyframeCount = 2; pd.motionStartTime = 0; pd.motionEndTime = 1;
     } else if (kind == 1) {
         MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
@@ -583,10 +586,10 @@ static int traced(int kind) {
     const int NX = 32, NY = 8, N = NX * NY * 3; id<MTLBuffer> rays = buf(N * 32), out = buf(N * 4); float *rp = rays.contents; memset(out.contents, 0, N * 4);
     for (int i = 0; i < N; i++) { float *r = rp + i * 8; memset(r, 0, 32); r[0] = -0.2f + 3.4f * (i % NX + 0.5f) / NX; r[1] = -0.2f + 1.4f * (i / NX % NY + 0.5f) / NY; r[2] = -1; r[3] = kind == 2 ? 0 : 0.5f * (i / (NX * NY)); r[6] = 1; }
     NSError *err = nil; id<MTLLibrary> tl = [dev newLibraryWithSource:MOVING options:nil error:&err];
-    NSString *kernel = kind == 0 || kind == 3 ? @"tmotion" : kind == 1 ? @"tinst" : kind == 4 ? @"tmbox" : @"tcurve";
+    NSString *kernel = kind == 0 || kind == 3 ? @"tmotion" : kind == 1 ? @"tinst" : kind == 4 ? @"tmbox" : kind == 5 ? @"tmtri" : @"tcurve";
     id<MTLComputePipelineState> tp = nil; id<MTLIntersectionFunctionTable> ft = nil;
-    if (tl && kind == 4) {
-        id<MTLFunction> box = [tl newFunctionWithName:@"movingbox"]; MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    if (tl && (kind == 4 || kind == 5)) {
+        id<MTLFunction> box = [tl newFunctionWithName:kind == 4 ? @"movingbox" : @"movingtri"]; MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
         MTLLinkedFunctions *lf = [MTLLinkedFunctions linkedFunctions]; lf.functions = @[box]; cd.computeFunction = [tl newFunctionWithName:kernel]; cd.linkedFunctions = lf;
         tp = [dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&err];
         MTLIntersectionFunctionTableDescriptor *td = [MTLIntersectionFunctionTableDescriptor new]; td.functionCount = 1;
@@ -617,10 +620,10 @@ static int traced(int kind) {
             float lx = x - 2 * r[3];
             if (fabsf(lx) < .01f || fabsf(lx - 1) < .01f || fabsf(y) < .01f || fabsf(y - 1) < .01f) continue;
             if (lx >= 0 && lx <= 1 && y >= 0 && y <= 1) want = 1;
-        } else if (kind == 0 || kind == 1 || kind == 3) {
+        } else if (kind == 0 || kind == 1 || kind == 3 || kind == 5) {
             float lx = x - 2 * r[3];
             if (fabsf(lx) < .01f || fabsf(y) < .01f || fabsf(lx + y - 1) < .01f) continue;
-            if (lx >= 0 && y >= 0 && lx + y <= 1) want = 1;
+            if (lx >= 0 && y >= 0 && lx + y <= 1 && (kind != 5 || r[3] < 0.75f)) want = 1;
         } else {
             float lx = x, near = fminf(fmaxf(lx, 0), 1), off = hypotf(lx - near, y - 0.5f);
             if (fabsf(off - 0.2f) < .01f) continue;
@@ -635,6 +638,7 @@ static int motionInst(void) { return traced(1); }
 static int curveCase(void) { return traced(2); }
 static int motionPrivate(void) { return traced(3); }
 static int motionBox(void) { return traced(4); }
+static int motionTriFn(void) { return traced(5); }
 
 // ---- functions called through a table: linked statically, as binary functions, and added to a finished pipeline --------------
 #define CALLEES "[[visible]] float twice(float x) { return 2 * x; }\n[[visible]] float plus100(float x) { return x + 100; }\n"
@@ -825,7 +829,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"tileplain", tilePlain}, {"rtable", renderTable},
         {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone},
         {"newcalls", newCalls}, {"clock", clockRate},
-        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"motionbox", motionBox}, {"resolvepriv", resolvePrivate}};
+        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

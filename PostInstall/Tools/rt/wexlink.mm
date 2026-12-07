@@ -211,8 +211,9 @@ static NSString *wrapper(WexFunction *f, NSUInteger sig, NSString *ret, NSArray<
         require(i + 1 < types.count, @"short table call");
         have[@"barycentric_coord"] = @[@(i), types[i]]; have[@"front_facing"] = @[@(i + 1), types[i + 1]];
     }
-    // a moving structure also passes the ray's time to a box function, after the flag at 10
-    if (box && types.count > 11 && [types[10] isEqualToString:@"i1"] && [types[11] isEqualToString:@"float"]) have[@"time"] = @[@11, types[11]];
+    // a moving structure ends every table call with: the ray's time, the keyframe count, the start and end times
+    NSUInteger n = types.count;
+    if (n > 13 && [types[n - 4] isEqualToString:@"float"] && [types[n - 3] isEqualToString:@"i32"] && [types[n - 2] isEqualToString:@"float"] && [types[n - 1] isEqualToString:@"float"]) have[@"time"] = @[@(n - 4), types[n - 4]];
     NSString *table = types[4]; NSMutableArray *body = [NSMutableArray new], *call = [NSMutableArray new];
     for (NSUInteger k = 0; k < MIN(f.ins.count, f.params.count); k++) {
         NSString *tag = f.ins[k][0], *want = f.params[k]; int loc = [f.ins[k][1] intValue];

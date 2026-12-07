@@ -11,7 +11,7 @@
 // kernels over the attachments (see tileToCompute).
 // Not possible or not done on this driver and compiler: sparse resources (answered NO), tensors and machine learning, depth
 // bounds test (ignored), explicit tile layouts and multisampled imageblocks; the compiler crashes building moving curves
-// (also without Metal 4); [[time]] reaches box intersection functions only.
+// (also without Metal 4).
 // What stands in for what:
 //   argument table      buffer addresses are looked up among the buffers this process created (device and heap
 //                       allocations are tracked), then bound with setBuffer; texture and sampler ids are made up here because

@@ -83,25 +83,35 @@ static BOOL fromElsewhere(id<MTLFunction> stage, NSArray<id<MTLFunction>> *linke
 }
 // nil when the pipeline needs nothing beyond what loading the kernel's library did; p itself when it needs more than
 // that and it cannot be done, so that creating it fails instead of running without those functions
-static MTLComputePipelineDescriptor *joined(MTLComputePipelineDescriptor *p) {
-    id<MTLFunction> kernel = p.computeFunction;
-    if (!fromElsewhere(kernel, p.linkedFunctions.functions)) return nil;
-    NSData *bc = bitcodeOf(asShipped(kernel));
+// nil: nothing to do; the stage itself: it needs the functions and they cannot be linked; else the stage with them in it.
+// The container says what kind of function it holds, so there is one per kind.
+static id<MTLFunction> joinedStage(id<MTLFunction> stage, NSArray<id<MTLFunction>> *functions) {
+    if (!fromElsewhere(stage, functions)) return nil;
+    NSData *bc = bitcodeOf(asShipped(stage));
     static const char *const marks[] = {"air.get_function_pointer_visible_function_table", "air.intersection_function_table"};
     if (!memmem(bc.bytes, bc.length, marks[0], strlen(marks[0])) && !memmem(bc.bytes, bc.length, marks[1], strlen(marks[1]))) return nil;
     NSMutableArray *linked = [NSMutableArray new], *names = [NSMutableArray new];
-    for (id<MTLFunction> x in p.linkedFunctions.functions) {
+    for (id<MTLFunction> x in functions) {
         NSData *b = bitcodeOf(asShipped(x));
-        if (!b || (x.functionType != MTLFunctionTypeVisible && x.functionType != MTLFunctionTypeIntersection)) return p;
+        if (!b || (x.functionType != MTLFunctionTypeVisible && x.functionType != MTLFunctionTypeIntersection)) return stage;
         [linked addObject:@[x.name, b, @(x.functionType == MTLFunctionTypeIntersection)]]; [names addObject:x.name];
     }
-    NSData *empty = emptyLibrary(kernel.device);
-    if (!empty) return p;
+    NSData *empty = stage.functionType == MTLFunctionTypeVertex ? containerOf(stage.device, @"vertex void wexrt_function() {}")
+                  : stage.functionType == MTLFunctionTypeFragment ? containerOf(stage.device, @"fragment void wexrt_function() {}") : emptyLibrary(stage.device);
+    if (!empty) return stage;
     NSMutableString *log = [NSMutableString new];
-    id<MTLFunction> f = rebuilt(kernel.device, wexJoin(bc, kernel.name, linked, empty, log), kernel.name, "linking functions from other libraries", log);
-    if (!f) return p;
+    id<MTLFunction> f = rebuilt(stage.device, wexJoin(bc, stage.name, linked, empty, log), stage.name, "linking functions from other libraries", log);
+    if (!f) return stage;
     @synchronized (linkedNames()) { [linkedNames() addObjectsFromArray:names]; }
-    if (getenv("RTVERBOSE")) fprintf(stderr, "rtshim: %s linked with %lu function(s) at pipeline creation\n", kernel.name.UTF8String, (unsigned long)linked.count);
+    if (getenv("RTVERBOSE")) fprintf(stderr, "rtshim: %s linked with %lu function(s) at pipeline creation\n", stage.name.UTF8String, (unsigned long)linked.count);
+    return f;
+}
+// nil when the pipeline needs nothing beyond what loading the kernel's library did; p itself when it needs more than
+// that and it cannot be done, so that creating it fails instead of running without those functions
+static MTLComputePipelineDescriptor *joined(MTLComputePipelineDescriptor *p) {
+    id<MTLFunction> f = joinedStage(p.computeFunction, p.linkedFunctions.functions);
+    if (!f) return nil;
+    if (f == p.computeFunction) return p;
     MTLComputePipelineDescriptor *q = [p copy]; q.computeFunction = f; q.linkedFunctions = [MTLLinkedFunctions new]; return q;
 }
 #endif
@@ -129,16 +139,24 @@ static MTLComputePipelineDescriptor *unlinked(MTLComputePipelineDescriptor *p) {
     MTLComputePipelineDescriptor *q = [p copy]; q.linkedFunctions = [MTLLinkedFunctions new]; return q;
 }
 static MTLRenderPipelineDescriptor *unlinkedRender(MTLRenderPipelineDescriptor *p) {
-    BOOL (^ours)(MTLLinkedFunctions *, id<MTLFunction>) = ^BOOL(MTLLinkedFunctions *l, id<MTLFunction> stage) {
+    if (![p isKindOfClass:MTLRenderPipelineDescriptor.class]) return p;
 #ifdef WEXNATIVE
-        if (l.functions.count && originOf(stage) && fromElsewhere(stage, l.functions)) return NO;   // render stages are not linked here: let it fail
+    // a stage that calls functions of another library is rebuilt with them inside; when that fails the pipeline is left to fail
+    id<MTLFunction> jv = joinedStage(p.vertexFunction, p.vertexLinkedFunctions.functions), jf = joinedStage(p.fragmentFunction, p.fragmentLinkedFunctions.functions);
+    if ((jv && jv == p.vertexFunction) || (jf && jf == p.fragmentFunction)) return p;
+    if (jv || jf) {
+        MTLRenderPipelineDescriptor *q = [p copy];
+        if (jv) { q.vertexFunction = jv; q.vertexLinkedFunctions = [MTLLinkedFunctions new]; }
+        if (jf) { q.fragmentFunction = jf; q.fragmentLinkedFunctions = [MTLLinkedFunctions new]; }
+        p = q;
+    }
 #endif
+    BOOL (^ours)(MTLLinkedFunctions *) = ^BOOL(MTLLinkedFunctions *l) {
         NSArray<id<MTLFunction>> *all = [l.functions ?: @[] arrayByAddingObjectsFromArray:l.binaryFunctions ?: @[]];
         for (id<MTLFunction> x in all) if (x.functionType != MTLFunctionTypeIntersection && !(x.functionType == MTLFunctionTypeVisible && emulatedVisible(x.name))) return NO;
         return all.count > 0;
     };
-    if (![p isKindOfClass:MTLRenderPipelineDescriptor.class]) return p;
-    BOOL v = ours(p.vertexLinkedFunctions, p.vertexFunction), f = ours(p.fragmentLinkedFunctions, p.fragmentFunction);
+    BOOL v = ours(p.vertexLinkedFunctions), f = ours(p.fragmentLinkedFunctions);
     if (!v && !f) return p;
     MTLRenderPipelineDescriptor *q = [p copy];
     if (v) q.vertexLinkedFunctions = [MTLLinkedFunctions new];

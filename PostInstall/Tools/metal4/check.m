@@ -395,7 +395,7 @@ static NSString *const TRACE = @"#include <metal_stdlib>\n#include <metal_raytra
 "kernel void trace(instance_acceleration_structure a [[buffer(0)]], const device Ray *rays [[buffer(1)]], device Hit *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {\n"
 "    ray r(rays[i].o.xyz, rays[i].d.xyz, 0.0, 100.0);\n    intersector<triangle_data, instancing> x;\n    auto h = x.intersect(r, a);\n    bool none = h.type == intersection_type::none;\n"
 "    out[i] = Hit{none ? -1.0f : h.distance, none ? -1 : int(h.primitive_id), none ? -1 : int(h.instance_id), 0};\n}\n";
-static int accel(void) {   // a triangle structure and an instance structure (two instances) built through Metal 4, then rays against it
+static int accelWith(BOOL gpu, int count) {   // a triangle structure and an instance structure (two instances) built through Metal 4, then rays against it
     if (!getenv("WEXM4_MESH")) return -3;
     float tri[9] = {0, 0, 0, 1, 0, 0, 0, 1, 0}; id<MTLBuffer> vb = [dev newBufferWithBytes:tri length:sizeof tri options:MTLResourceStorageModeShared];
     MTL4AccelerationStructureTriangleGeometryDescriptor *g = [MTL4AccelerationStructureTriangleGeometryDescriptor new];
@@ -413,7 +413,16 @@ static int accel(void) {   // a triangle structure and an instance structure (tw
     id<MTLBuffer> ib = [dev newBufferWithBytes:inst length:sizeof inst options:MTLResourceStorageModeShared];
     MTL4InstanceAccelerationStructureDescriptor *td = [MTL4InstanceAccelerationStructureDescriptor new];
     td.instanceDescriptorBuffer = MTL4BufferRangeMake(ib.gpuAddress, sizeof inst); td.instanceCount = 2; td.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
-    MTLAccelerationStructureSizes tz = [dev accelerationStructureSizesWithDescriptor:td];
+    // gpu: the instances and their count are put into private buffers by the same encoder that builds from them
+    uint32_t two = count; id<MTLBuffer> csrc = [dev newBufferWithBytes:&two length:4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> pib = [dev newBufferWithLength:4 * sizeof inst[0] options:MTLResourceStorageModePrivate], pc = [dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+    MTL4AccelerationStructureDescriptor *top = td;
+    if (gpu) {
+        MTL4IndirectInstanceAccelerationStructureDescriptor *ind = [MTL4IndirectInstanceAccelerationStructureDescriptor new];
+        ind.instanceDescriptorBuffer = MTL4BufferRangeMake(pib.gpuAddress, pib.length); ind.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeIndirect;
+        ind.maxInstanceCount = 4; ind.instanceCountBuffer = MTL4BufferRangeMake(pc.gpuAddress, 4); top = ind;
+    }
+    MTLAccelerationStructureSizes tz = [dev accelerationStructureSizesWithDescriptor:top];
     id<MTLAccelerationStructure> tlas = [dev newAccelerationStructureWithSize:tz.accelerationStructureSize];
     id<MTLBuffer> scratch2 = buf(MAX(tz.buildScratchBufferSize, 4096));
     const int NX = 24, NY = 12, N = NX * NY; id<MTLBuffer> rays = buf(N * 32), hits = buf(N * 16); float *rp = rays.contents; memset(hits.contents, 0, N * 16);
@@ -424,7 +433,8 @@ static int accel(void) {   // a triangle structure and an instance structure (tw
     id<MTL4ArgumentTable> t = table(); [t setResource:tlas.gpuResourceID atBufferIndex:0]; [t setAddress:rays.gpuAddress atIndex:1]; [t setAddress:hits.gpuAddress atIndex:2];
     id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e buildAccelerationStructure:blas descriptor:pd scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress, scratch.length)];
-    [e buildAccelerationStructure:tlas descriptor:td scratchBuffer:MTL4BufferRangeMake(scratch2.gpuAddress, scratch2.length)];
+    if (gpu) { [e copyFromBuffer:ib sourceOffset:0 toBuffer:pib destinationOffset:0 size:sizeof inst]; [e copyFromBuffer:csrc sourceOffset:0 toBuffer:pc destinationOffset:0 size:4]; }
+    [e buildAccelerationStructure:tlas descriptor:top scratchBuffer:MTL4BufferRangeMake(scratch2.gpuAddress, scratch2.length)];
     [e writeCompactedAccelerationStructureSize:blas toBuffer:MTL4BufferRangeMake(csize.gpuAddress, 16)];
     [e setComputePipelineState:tp]; [e setArgumentTable:t]; [e dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [e endEncoding];
@@ -433,7 +443,7 @@ static int accel(void) {   // a triangle structure and an instance structure (tw
     struct H { float t; int prim, inst, user; } *h = hits.contents; int seen = 0;
     for (int j = 0; j < NY; j++) for (int i = 0; i < NX; i++) {
         float x = rp[(j * NX + i) * 8], y = rp[(j * NX + i) * 8 + 1]; int want = -1; BOOL edge = NO;
-        for (int k = 0; k < 2; k++) { float lx = x - 2 * k; if (lx >= 0 && y >= 0 && lx + y <= 1) want = k; if (fabsf(lx) < .01f || fabsf(y) < .01f || fabsf(lx + y - 1) < .01f) edge = YES; }
+        for (int k = 0; k < (gpu ? count : 2); k++) { float lx = x - 2 * k; if (lx >= 0 && y >= 0 && lx + y <= 1) want = k; if (fabsf(lx) < .01f || fabsf(y) < .01f || fabsf(lx + y - 1) < .01f) edge = YES; }
         if (edge) continue; seen++;
         struct H r = h[j * NX + i]; if (r.inst != want || (want >= 0 && fabsf(r.t - 1) > 1e-3f)) bad++;
     }
@@ -670,20 +680,22 @@ static int tilePlain(void) {
 }
 
 // a fragment function table: two functions of the fragment shader's library, one given statically, one as a binary function
-static int renderTable(void) {
+static int renderTableWith(BOOL other) {
     if (!getenv("WEXM4_MESH")) return -3;
-    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
-        "[[visible]] float4 red() { return float4(1, 0, 0, 1); }\n[[visible]] float4 green() { return float4(0, 1, 0, 1); }\n"
+    NSString *callees = @"[[visible]] float4 red() { return float4(1, 0, 0, 1); }\n[[visible]] float4 green() { return float4(0, 1, 0, 1); }\n";
+    NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n%@"
         "vertex V vt(uint v [[vertex_id]]) { V o; o.p = float4(v == 1 ? 3 : -1, v == 2 ? 3 : -1, 0.5, 1); return o; }\n"
-        "fragment float4 ft(V v [[stage_in]], visible_function_table<float4()> t [[buffer(0)]]) { return t[v.p.x < 32 ? 0 : 1](); }\n";
+        "fragment float4 ft(V v [[stage_in]], visible_function_table<float4()> t [[buffer(0)]]) { return t[v.p.x < 32 ? 0 : 1](); }\n", other ? @"" : callees];
     NSError *e = nil; MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; id<MTLLibrary> l = [compiler newLibraryWithDescriptor:ld error:&e];
-    MTL4LibraryFunctionDescriptor *(^fn)(NSString *) = ^(NSString *n) { MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.name = n; f.library = l; return f; };
+    ld.source = [@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:callees]; id<MTLLibrary> l2 = other ? [compiler newLibraryWithDescriptor:ld error:&e] : l;
+    MTL4LibraryFunctionDescriptor *(^fn)(NSString *) = ^(NSString *n) { MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.name = n; f.library = n.length > 2 ? l2 : l; return f; };
     MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
     d.vertexFunctionDescriptor = fn(@"vt"); d.fragmentFunctionDescriptor = fn(@"ft"); d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     MTL4StaticLinkingDescriptor *sl = [MTL4StaticLinkingDescriptor new]; sl.functionDescriptors = @[fn(@"red")]; d.fragmentStaticLinkingDescriptor = sl;
-    id<MTLRenderPipelineState> p = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
     MTL4BinaryFunctionDescriptor *bd = [MTL4BinaryFunctionDescriptor new]; bd.name = @"green"; bd.functionDescriptor = fn(@"green");
     id<MTL4BinaryFunction> green = [compiler newBinaryFunctionWithDescriptor:bd compilerTaskOptions:nil error:&e];
+    MTL4RenderPipelineDynamicLinkingDescriptor *dl = [MTL4RenderPipelineDynamicLinkingDescriptor new]; if (green) dl.fragmentLinkingDescriptor.binaryLinkedFunctions = @[green];
+    id<MTLRenderPipelineState> p = [compiler newRenderPipelineStateWithDescriptor:d dynamicLinkingDescriptor:dl compilerTaskOptions:nil error:&e];
     if (!p || !green) { printf("rtable: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
     MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new]; td.functionCount = 2;
     id<MTLVisibleFunctionTable> vt = [p newVisibleFunctionTableWithDescriptor:td stage:MTLRenderStageFragment];
@@ -697,6 +709,13 @@ static int renderTable(void) {
     if (!finish(@[cb], nil)) return -2;
     if (!run) return -1; return pixels(t, ^int(int x, int y, const uint8_t *q) { return x < 32 ? (q[0] == 255 && q[1] == 0) : (q[0] == 0 && q[1] == 255); });
 }
+
+static int accel(void) { return accelWith(NO, 2); }
+static int accelGpu(void) { return accelWith(YES, 2); }
+static int accelNone(void) { return accelWith(YES, 0); }
+
+static int renderTable(void) { return renderTableWith(NO); }
+static int renderTableOther(void) { return renderTableWith(YES); }
 
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
@@ -713,7 +732,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer},
         {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase},
         {"linked", linkedStatic}, {"binary", linkedBinary}, {"addbinary", linkedAdded}, {"samelib", linkedOwn},
-        {"tileplain", tilePlain}, {"rtable", renderTable}};
+        {"tileplain", tilePlain}, {"rtable", renderTable},
+        {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

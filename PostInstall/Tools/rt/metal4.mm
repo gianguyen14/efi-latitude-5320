@@ -330,6 +330,35 @@ static NSArray<MTLMotionKeyframeData *> *keyframes(MTL4BufferRange table, NSUInt
 #define CURVES(o, t) o.controlPointCount = t.controlPointCount; o.controlPointStride = t.controlPointStride; o.controlPointFormat = t.controlPointFormat; \
     o.radiusFormat = t.radiusFormat; o.radiusStride = t.radiusStride; o.indexBuffer = rbuf(t.indexBuffer, &off); o.indexBufferOffset = off; o.indexType = t.indexType; \
     o.segmentCount = t.segmentCount; o.segmentControlPointCount = t.segmentControlPointCount; o.curveType = t.curveType; o.curveBasis = t.curveBasis; o.curveEndCaps = t.curveEndCaps
+// Instance descriptors and their count are read by the CPU: first everything before must have run, and private buffers
+// are copied out. The descriptor is rewritten to point at the copies; an indirect count becomes the number it holds.
+static MTL4AccelerationStructureDescriptor *fetched(WexM4Run *r, id<MTLDevice> dev, MTL4AccelerationStructureDescriptor *d, NSMutableArray *keep) {
+    BOOL indirect = [d isKindOfClass:[MTL4IndirectInstanceAccelerationStructureDescriptor class]];
+    if (!indirect && ![d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) return d;
+    [r sync];
+    MTL4BufferRange (^readable)(MTL4BufferRange, NSUInteger) = ^MTL4BufferRange(MTL4BufferRange x, NSUInteger n) {
+        NSUInteger off = 0; id<MTLBuffer> b = rbuf(x, &off);
+        if (!b || b.storageMode != MTLStorageModePrivate) return x;
+        n = MIN(n, b.length - off);
+        id<MTLBuffer> copy = [dev newBufferWithLength:MAX(n, 4) options:MTLResourceStorageModeShared]; [keep addObject:copy];
+        if (n) { [[r blit] copyFromBuffer:b sourceOffset:off toBuffer:copy destinationOffset:0 size:n]; [r sync]; }   // a copy of nothing faults
+        return MTL4BufferRangeMake(copy.gpuAddress, copy.length);
+    };
+    MTL4InstanceAccelerationStructureDescriptor *m;
+    if (indirect) {
+        MTL4IndirectInstanceAccelerationStructureDescriptor *s = (id)d;
+        m = [MTL4InstanceAccelerationStructureDescriptor new]; m.usage = s.usage;
+        m.instanceDescriptorBuffer = s.instanceDescriptorBuffer; m.instanceDescriptorStride = s.instanceDescriptorStride; m.instanceDescriptorType = s.instanceDescriptorType;
+        m.motionTransformBuffer = s.motionTransformBuffer; m.motionTransformCount = s.maxMotionTransformCount; m.instanceTransformationMatrixLayout = s.instanceTransformationMatrixLayout;
+        m.motionTransformType = s.motionTransformType; m.motionTransformStride = s.motionTransformStride;
+        NSUInteger off = 0; id<MTLBuffer> c = rbuf(readable(s.instanceCountBuffer, 4), &off);
+        m.instanceCount = c ? MIN(*(const uint32_t *)((const char *)c.contents + off), s.maxInstanceCount) : 0;
+    } else m = [(MTL4InstanceAccelerationStructureDescriptor *)d copy];
+    NSUInteger stride = m.instanceDescriptorStride ?: (m.instanceDescriptorType == MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion
+        ? sizeof(MTLIndirectAccelerationStructureMotionInstanceDescriptor) : sizeof(MTLIndirectAccelerationStructureInstanceDescriptor));
+    m.instanceDescriptorBuffer = readable(m.instanceDescriptorBuffer, m.instanceCount * stride);
+    return m;
+}
 // fill = also read the instance buffer (needs the contents): sizes are asked without it
 static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4AccelerationStructureDescriptor *d, BOOL fill, id<MTLBuffer> *keep) {
     if ([d isKindOfClass:[MTL4PrimitiveAccelerationStructureDescriptor class]]) {
@@ -425,7 +454,13 @@ static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4Acce
         if (keep) *keep = out;
         return m;
     }
-    unsupported("indirect instance counts and other acceleration structure descriptors"); return nil;
+    if ([d isKindOfClass:[MTL4IndirectInstanceAccelerationStructureDescriptor class]]) {   // sizes: for as many as it may hold
+        MTL4IndirectInstanceAccelerationStructureDescriptor *s = (id)d; MTL4InstanceAccelerationStructureDescriptor *m = [MTL4InstanceAccelerationStructureDescriptor new];
+        m.usage = s.usage; m.instanceCount = s.maxInstanceCount; m.instanceDescriptorType = s.instanceDescriptorType; m.motionTransformBuffer = s.motionTransformBuffer;
+        m.motionTransformCount = s.maxMotionTransformCount; m.motionTransformType = s.motionTransformType; m.motionTransformStride = s.motionTransformStride;
+        return convertAS(dev, m, NO, keep);
+    }
+    unsupported("other acceleration structure descriptors"); return nil;
 }
 
 // ---- tile functions as compute kernels ---------------------------------------------------------------------------------------
@@ -693,24 +728,24 @@ static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass);   // 
     if (!sb) { unsupported("acceleration structure build without a scratch buffer"); return; }
     id<MTLDevice> dev = owner->dev; MTL4AccelerationStructureDescriptor *copy = [d copy];
     [self op:^(WexM4Run *r) {
-        id<MTLBuffer> keep = nil; MTLAccelerationStructureDescriptor *m = convertAS(dev, copy, YES, &keep);
+        NSMutableArray *copies = [NSMutableArray new]; id<MTLBuffer> keep = nil; MTLAccelerationStructureDescriptor *m = convertAS(dev, fetched(r, dev, copy, copies), YES, &keep);
         if (!m) return;
         [r end];
         id<MTLAccelerationStructureCommandEncoder> e = [r->cb accelerationStructureCommandEncoder];
         [e buildAccelerationStructure:a descriptor:m scratchBuffer:sb scratchBufferOffset:soff]; [e endEncoding];
-        [r->cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)keep; (void)m; }];
+        [r->cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)keep; (void)m; (void)copies; }];
     }];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)src descriptor:(MTL4AccelerationStructureDescriptor *)d destination:(id<MTLAccelerationStructure>)dst scratchBuffer:(MTL4BufferRange)s options:(MTLAccelerationStructureRefitOptions)opt {
     NSUInteger soff = 0; id<MTLBuffer> sb = rbuf(s, &soff);
     id<MTLDevice> dev = owner->dev; MTL4AccelerationStructureDescriptor *copy = [d copy];
     [self op:^(WexM4Run *r) {
-        id<MTLBuffer> keep = nil; MTLAccelerationStructureDescriptor *m = convertAS(dev, copy, YES, &keep);
+        NSMutableArray *copies = [NSMutableArray new]; id<MTLBuffer> keep = nil; MTLAccelerationStructureDescriptor *m = convertAS(dev, fetched(r, dev, copy, copies), YES, &keep);
         if (!m) return;
         [r end];
         id<MTLAccelerationStructureCommandEncoder> e = [r->cb accelerationStructureCommandEncoder];
         [e refitAccelerationStructure:src descriptor:m destination:dst ?: src scratchBuffer:sb scratchBufferOffset:soff options:opt]; [e endEncoding];
-        [r->cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)keep; (void)m; }];
+        [r->cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)keep; (void)m; (void)copies; }];
     }];
 }
 - (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)src descriptor:(MTL4AccelerationStructureDescriptor *)d destination:(id<MTLAccelerationStructure>)dst scratchBuffer:(MTL4BufferRange)s {
@@ -784,7 +819,7 @@ static void handles(id<MTLComputePipelineState> p, NSDictionary<NSString *, id<M
 typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLPixelFormat stencil, NSError **error);
 @interface WexM4Pipeline : NSObject <MTLRenderPipelineState> {
     id<MTLRenderPipelineState> first; PipelineBuilder build; NSMutableDictionary<NSNumber *, id> *variants; BOOL inherited; uint8_t used;
-    @public id<MTLLibrary> vlib, flib; NSMutableDictionary<NSString *, id<MTLFunction>> *vnamed, *fnamed;
+    @public id<MTLLibrary> vlib, flib; NSMutableDictionary<NSString *, id<MTLFunction>> *vnamed, *fnamed; NSArray *vlinked, *flinked;
 }
 - (instancetype)initWith:(PipelineBuilder)b error:(NSError **)e;
 - (void)outputs:(MTL4RenderPipelineColorAttachmentDescriptorArray *)c inherited:(BOOL)i;
@@ -819,15 +854,15 @@ typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLP
 }
 - (BOOL)inherited { return inherited; }
 - (uint8_t)used { return used; }
-// Function tables in render stages work for functions of the stage's own library only: they are linked into it when it is
-// loaded (rtshim.m). Anything else gets no handle.
+// Functions of the stage's own library are in it from the start; those of other libraries are linked in when the pipeline
+// is made (rtshim.m), so they must be named then: none can be added afterwards.
 - (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)n stage:(MTLRenderStages)st {
     id<MTLFunction> f = (st == MTLRenderStageVertex ? vnamed : st == MTLRenderStageFragment ? fnamed : nil)[n];
     return f ? [first functionHandleWithFunction:f stage:st] : nil;
 }
 - (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)x stage:(MTLRenderStages)st {
     WexM4Binary *b = (WexM4Binary *)x; id<MTLLibrary> l = st == MTLRenderStageVertex ? vlib : st == MTLRenderStageFragment ? flib : nil;
-    if (!l || b->from != l) { unsupported("render stage function from another library"); return nil; }
+    if (!l || (b->from != l && ![(st == MTLRenderStageVertex ? vlinked : flinked) containsObject:b->fn])) { unsupported("render stage function the pipeline was not made with"); return nil; }
     return [first functionHandleWithFunction:b->fn stage:st];
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(MTL4RenderPipelineBinaryFunctionsDescriptor *)more error:(NSError **)e {
@@ -835,7 +870,7 @@ typedef id<MTLRenderPipelineState> (^PipelineBuilder)(MTLPixelFormat depth, MTLP
     for (WexM4Binary *b in more.vertexAdditionalBinaryFunctions) ok = ok && b->from == vlib;
     for (WexM4Binary *b in more.fragmentAdditionalBinaryFunctions) ok = ok && b->from == flib;
     if (ok) return (id<MTLRenderPipelineState>)self;   // they are in the stage already
-    if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:12 userInfo:@{NSLocalizedDescriptionKey: @"only vertex and fragment functions of the stage's own library can be added"}];
+    if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:12 userInfo:@{NSLocalizedDescriptionKey: @"only vertex and fragment functions of the stage's own library can be added afterwards"}];
     return nil;
 }
 - (id)forwardingTargetForSelector:(SEL)s { return first; }
@@ -851,10 +886,12 @@ static void colours(MTL4RenderPipelineColorAttachmentDescriptorArray *from, MTLR
         d.writeMask = s.writeMask;
     }
 }
-static id<MTLRenderPipelineState> renderPipeline(id<MTLDevice> dev, MTL4RenderPipelineDescriptor *s, MTLPixelFormat depth, MTLPixelFormat stencil, NSError **e) {
+static id<MTLRenderPipelineState> renderPipeline(id<MTLDevice> dev, MTL4RenderPipelineDescriptor *s, NSArray *vlinked, NSArray *flinked, MTLPixelFormat depth, MTLPixelFormat stencil, NSError **e) {
     MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
     p.vertexFunction = function(s.vertexFunctionDescriptor, e); if (!p.vertexFunction) return nil;
     if (s.fragmentFunctionDescriptor && !(p.fragmentFunction = function(s.fragmentFunctionDescriptor, e))) return nil;
+    if (vlinked.count) { MTLLinkedFunctions *l = [MTLLinkedFunctions new]; l.functions = vlinked; p.vertexLinkedFunctions = l; }
+    if (flinked.count) { MTLLinkedFunctions *l = [MTLLinkedFunctions new]; l.functions = flinked; p.fragmentLinkedFunctions = l; }
     if (s.label) p.label = s.label;
     p.vertexDescriptor = s.vertexDescriptor; p.rasterSampleCount = s.rasterSampleCount ?: 1;
     p.alphaToCoverageEnabled = s.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled; p.alphaToOneEnabled = s.alphaToOneState == MTL4AlphaToOneStateEnabled;
@@ -1214,8 +1251,19 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
     return made;
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e {
+    return [self newRenderPipelineStateWithDescriptor:d dynamicLinkingDescriptor:nil compilerTaskOptions:o error:e];
+}
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)dl compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e {
     id<MTLDevice> device = dev; PipelineBuilder b;
-    if ([d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) { MTL4RenderPipelineDescriptor *c = [(MTL4RenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return renderPipeline(device, c, dp, st, er); }; }
+    NSMutableDictionary *vnamed = [NSMutableDictionary new], *fnamed = [NSMutableDictionary new]; NSMutableArray *vlinked = [NSMutableArray new], *flinked = [NSMutableArray new];
+    if ([d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+        MTL4RenderPipelineDescriptor *rd = (id)d;
+        for (MTL4FunctionDescriptor *x in rd.vertexStaticLinkingDescriptor.functionDescriptors) { id<MTLFunction> g = function(x, e); if (!g) return nil; vnamed[g.name] = g; if (libraryOf(x) != libraryOf(rd.vertexFunctionDescriptor)) [vlinked addObject:g]; }
+        for (MTL4FunctionDescriptor *x in rd.fragmentStaticLinkingDescriptor.functionDescriptors) { id<MTLFunction> g = function(x, e); if (!g) return nil; fnamed[g.name] = g; if (libraryOf(x) != libraryOf(rd.fragmentFunctionDescriptor)) [flinked addObject:g]; }
+        for (WexM4Binary *x in dl.vertexLinkingDescriptor.binaryLinkedFunctions) if (x->from != libraryOf(rd.vertexFunctionDescriptor)) [vlinked addObject:x->fn];
+        for (WexM4Binary *x in dl.fragmentLinkingDescriptor.binaryLinkedFunctions) if (x->from != libraryOf(rd.fragmentFunctionDescriptor)) [flinked addObject:x->fn];
+    }
+    if ([d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) { MTL4RenderPipelineDescriptor *c = [(MTL4RenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return renderPipeline(device, c, vlinked, flinked, dp, st, er); }; }
     else if ([d isKindOfClass:[MTL4MeshRenderPipelineDescriptor class]]) { MTL4MeshRenderPipelineDescriptor *c = [(MTL4MeshRenderPipelineDescriptor *)d copy]; b = ^id<MTLRenderPipelineState>(MTLPixelFormat dp, MTLPixelFormat st, NSError **er) { return meshPipeline(device, c, dp, st, er); }; }
     else if ([d isKindOfClass:[MTL4TileRenderPipelineDescriptor class]]) {
         MTL4TileRenderPipelineDescriptor *t = (id)d;
@@ -1243,12 +1291,9 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
     [made outputs:pr.colorAttachments inherited:pr.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited];
     if (made && [d isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
         made->vlib = libraryOf(pr.vertexFunctionDescriptor); made->flib = libraryOf(pr.fragmentFunctionDescriptor);
-        made->vnamed = [NSMutableDictionary new]; made->fnamed = [NSMutableDictionary new];
-        for (MTL4FunctionDescriptor *x in pr.vertexStaticLinkingDescriptor.functionDescriptors) { id<MTLFunction> g = libraryOf(x) == made->vlib ? function(x, nil) : nil; if (g) made->vnamed[g.name] = g; }
-        for (MTL4FunctionDescriptor *x in pr.fragmentStaticLinkingDescriptor.functionDescriptors) { id<MTLFunction> g = libraryOf(x) == made->flib ? function(x, nil) : nil; if (g) made->fnamed[g.name] = g; }
+        made->vnamed = vnamed; made->fnamed = fnamed; made->vlinked = vlinked; made->flinked = flinked;
     } LOG("render pipeline %s%s", made ? "built" : "FAILED: ", made ? "" : (e && *e ? [*e localizedDescription].UTF8String : "?")); return made;
 }
-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d dynamicLinkingDescriptor:(MTL4RenderPipelineDynamicLinkingDescriptor *)l compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4PipelineDescriptor *)d pipeline:(id<MTLRenderPipelineState>)p error:(NSError **)e { return [self newRenderPipelineStateWithDescriptor:d compilerTaskOptions:(MTL4CompilerTaskOptions *)NULL error:e]; }
 - (id<MTL4BinaryFunction>)newBinaryFunctionWithDescriptor:(MTL4BinaryFunctionDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e {
     id<MTLFunction> f = function(d.functionDescriptor, e); if (!f) return nil;

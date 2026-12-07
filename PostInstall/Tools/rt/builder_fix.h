@@ -74,10 +74,13 @@ static NSData *bitcodeOf(id<MTLFunction> f) {      // a specialized function's b
     if (![(id)f respondsToSelector:s]) return nil;
     return (NSData *)((dispatch_data_t (*)(id, SEL))[(id)f methodForSelector:s])(f, s);
 }
+static NSData *containerOf(id<MTLDevice> d, NSString *source) {
+    id l = [d newLibraryWithSource:source options:nil error:nil]; SEL c = NSSelectorFromString(@"libraryDataContents");
+    return [l respondsToSelector:c] ? ((NSData *(*)(id, SEL))[l methodForSelector:c])(l, c) : nil;
+}
 static NSData *emptyLibrary(id<MTLDevice> d) {     // the container wexJoin and wexLimit put their function into
     static NSData *empty; static dispatch_once_t once;
-    dispatch_once(&once, ^{ id l = [d newLibraryWithSource:@"kernel void wexrt_function() {}" options:nil error:nil]; SEL c = NSSelectorFromString(@"libraryDataContents");
-        if ([l respondsToSelector:c]) empty = ((NSData *(*)(id, SEL))[l methodForSelector:c])(l, c); });
+    dispatch_once(&once, ^{ empty = containerOf(d, @"kernel void wexrt_function() {}"); });
     return empty;
 }
 static id<MTLFunction> rebuilt(id<MTLDevice> d, NSData *lib, NSString *name, const char *what, NSString *log) {

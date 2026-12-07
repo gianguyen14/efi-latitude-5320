@@ -597,6 +597,53 @@ static int motionTri(void) { return traced(0); }
 static int motionInst(void) { return traced(1); }
 static int curveCase(void) { return traced(2); }
 
+// ---- functions called through a table: linked statically, as binary functions, and added to a finished pipeline --------------
+#define CALLEES "[[visible]] float twice(float x) { return 2 * x; }\n[[visible]] float plus100(float x) { return x + 100; }\n"
+#define CALLER "kernel void call(visible_function_table<float(float)> t [[buffer(0)]], device float *o [[buffer(1)]], uint i [[thread_position_in_grid]]) { o[i] = t[i & 1](float(i)); }\n"
+// how 0: statically linked from another library, 1: binary functions, 2: the second one added afterwards, 3: all in one library
+static int called(int how) {
+    if (!getenv("WEXM4_MESH")) return -3;
+    NSString *pre = @"#include <metal_stdlib>\nusing namespace metal;\n";
+    NSError *e = nil; MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = [pre stringByAppendingString:how == 3 ? @CALLEES CALLER : @CALLER]; id<MTLLibrary> kl = [compiler newLibraryWithDescriptor:ld error:&e];
+    ld.source = [pre stringByAppendingString:@CALLEES]; id<MTLLibrary> fl = how == 3 ? kl : [compiler newLibraryWithDescriptor:ld error:&e];
+    if (!kl || !fl) { printf("linked: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    NSMutableArray<MTL4LibraryFunctionDescriptor *> *fd = [NSMutableArray new];
+    for (NSString *n in @[@"twice", @"plus100"]) { MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.name = n; f.library = fl; [fd addObject:f]; }
+    NSMutableArray<id<MTL4BinaryFunction>> *bin = [NSMutableArray new];
+    for (int k = 0; k < 2 && (how == 1 || how == 2); k++) {
+        MTL4BinaryFunctionDescriptor *b = [MTL4BinaryFunctionDescriptor new]; b.name = fd[k].name; b.functionDescriptor = fd[k];
+        id<MTL4BinaryFunction> x = [compiler newBinaryFunctionWithDescriptor:b compilerTaskOptions:nil error:&e];
+        if (!x) { printf("binary function: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+        [bin addObject:x];
+    }
+    MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *k = [MTL4LibraryFunctionDescriptor new]; k.name = @"call"; k.library = kl; d.computeFunctionDescriptor = k;
+    MTL4PipelineStageDynamicLinkingDescriptor *dyn = nil;
+    if (how == 0 || how == 3) { MTL4StaticLinkingDescriptor *sl = [MTL4StaticLinkingDescriptor new]; sl.functionDescriptors = fd; d.staticLinkingDescriptor = sl; }
+    else { dyn = [MTL4PipelineStageDynamicLinkingDescriptor new]; dyn.binaryLinkedFunctions = how == 2 ? @[bin[0]] : bin; d.supportBinaryLinking = how == 2; }
+    id<MTLComputePipelineState> p = [compiler newComputePipelineStateWithDescriptor:d dynamicLinkingDescriptor:dyn compilerTaskOptions:nil error:&e];
+    if (p && how == 2) p = [p newComputePipelineStateWithBinaryFunctions:@[bin[1]] error:&e];
+    if (!p) { printf("linked pipeline: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    MTLVisibleFunctionTableDescriptor *td = [MTLVisibleFunctionTableDescriptor new]; td.functionCount = 2;
+    id<MTLVisibleFunctionTable> vt = [p newVisibleFunctionTableWithDescriptor:td];
+    for (int i = 0; i < 2; i++) {
+        id<MTLFunctionHandle> h = how == 1 || how == 2 ? [p functionHandleWithBinaryFunction:bin[i]] : [p functionHandleWithName:fd[i].name];
+        if (!h) { printf("linked: no handle %d\n", i); return -2; }
+        [vt setFunction:h atIndex:i];
+    }
+    const int N = 1024; id<MTLBuffer> out = buf(N * 4); memset(out.contents, 0, N * 4);
+    id<MTL4ArgumentTable> t = table(); [t setResource:vt.gpuResourceID atBufferIndex:0]; [t setAddress:out.gpuAddress atIndex:1];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:p]; [en setArgumentTable:t]; [en dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; const float *o = out.contents; for (int i = 0; i < N; i++) CHECK(o[i] == (i & 1 ? i + 100.0f : 2.0f * i)); return bad;
+}
+static int linkedStatic(void) { return called(0); }
+static int linkedBinary(void) { return called(1); }
+static int linkedAdded(void) { return called(2); }
+static int linkedOwn(void) { return called(3); }
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -610,7 +657,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"indirect", indirect}, {"residency", residency}, {"feedback", feedback},
         {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase},
         {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer},
-        {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase}};
+        {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase},
+        {"linked", linkedStatic}, {"binary", linkedBinary}, {"addbinary", linkedAdded}, {"samelib", linkedOwn}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

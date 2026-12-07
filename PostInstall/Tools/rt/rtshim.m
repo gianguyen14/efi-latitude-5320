@@ -270,7 +270,7 @@ static void addingFunctions(Class pc) {
         }
         MTLComputePipelineDescriptor *p = [first copy];
         MTLLinkedFunctions *l = [p.linkedFunctions copy] ?: [MTLLinkedFunctions new];
-        l.binaryFunctions = [l.binaryFunctions ?: @[] arrayByAddingObjectsFromArray:more]; p.linkedFunctions = l;
+        l.functions = [l.functions ?: @[] arrayByAddingObjectsFromArray:more]; p.linkedFunctions = l;   // where the linking below looks
         return [self.device newComputePipelineStateWithDescriptor:p options:0 reflection:nil error:e];     // through the hooks below
     }), "@@:@^@");
 }

@@ -138,7 +138,8 @@ static void scratch_all(void) {
 typedef struct {
     Mem *out, *mv, *cdf;                                    // Y tiled NV12, motion vectors, CDF tables it leaves behind
     int pitch, uv_rows, width, height, mi_cols, mi_rows, type, order_hint, order_hints[8];
-    Mem *seg; int has_seg;                                  // segment map, made when a frame first needs one
+    int deep;                                               // 10 bit: two bytes a sample
+    Mem *seg; int has_seg;                                 // segment map, made when a frame first needs one
 } Surface;
 // ref[0] is the frame being decoded; seg_in: the primary reference's segment map, when this frame predicts from or keeps it
 typedef struct { Surface *ref[8]; Mem *cdf_in, *bits, *seg_in; int seg_zero; } Picture;
@@ -190,7 +191,7 @@ static void frame_state(const Av1 *p, const Picture *pic) {
         const Surface *x = pic->ref[r < 0 ? 0 : r];
         EMIT(c, AVP_SURFACE_STATE);
         if (r >= 0) SET(c, AVP_SURFACE_STATE__SurfaceID, 6 + r);
-        SET(c, AVP_SURFACE_STATE__SurfaceFormat, 4);                         // planar 4:2:0, 8 bit
+        SET(c, AVP_SURFACE_STATE__SurfaceFormat, x->deep ? 13 : 4);          // P010, or planar 4:2:0 8 bit
         SET(c, AVP_SURFACE_STATE__SurfacePitchMinus1, x->pitch - 1);
         SET(c, AVP_SURFACE_STATE__YOffsetforUCb, x->uv_rows);
     }
@@ -260,6 +261,7 @@ static void frame_state(const Av1 *p, const Picture *pic) {
         SET(c, AVP_PIC_STATE__FrameWidth, f->width - 1);
         SET(c, AVP_PIC_STATE__FrameHeight, f->height - 1);
         SET(c, AVP_PIC_STATE__SequenceChromaSubSamplingFormat, 1);           // 4:2:0 (Mesa's SS_420)
+        SET(c, AVP_PIC_STATE__SequencePixelBitDepthIdc, q->bit_depth > 8);
         SET(c, AVP_PIC_STATE__SequenceSuperblockSizeUsed, q->sb128);
         SET(c, AVP_PIC_STATE__SequenceEnableOrderHintFlag, q->order_hint);
         SET(c, AVP_PIC_STATE__SequenceOrderHintBitsMinus1, q->order_hint ? q->order_hint_bits - 1 : 0);
@@ -492,16 +494,17 @@ static size_t ytile(int x, int y, int pitch) {
     return (size_t)(y / 32) * pitch * 32 + x / 128 * 4096 + x % 128 / 16 * 512 + y % 32 * 16 + x % 16;
 }
 
+// I420, or for 10 bit the same with two bytes a sample in the low bits (yuv420p10le); the surface keeps them high (P010)
 static void write_i420(const Surface *x, FILE *out) {
-    static uint8_t *row; static int room;
-    if (room < x->width) row = realloc(row, room = x->width);
     for (int plane = 0; plane < 3; plane++) {
-        int w = plane ? (x->width + 1) / 2 : x->width, h = plane ? (x->height + 1) / 2 : x->height;
-        for (int y = 0; y < h; y++) {
-            for (int i = 0; i < w; i++)
-                row[i] = x->out->cpu[plane ? ytile(2 * i + plane - 1, x->uv_rows + y, x->pitch) : ytile(i, y, x->pitch)];
-            if (fwrite(row, 1, w, out) != (size_t)w) die("cannot write output");
-        }
+        int w = plane ? (x->width + 1) / 2 : x->width, h = plane ? (x->height + 1) / 2 : x->height, n = x->deep + 1;
+        for (int y = 0; y < h; y++)
+            for (int i = 0; i < w; i++) {
+                int at = (plane ? 2 * i + plane - 1 : i) * n, row = plane ? x->uv_rows + y : y;
+                int v = x->out->cpu[ytile(at, row, x->pitch)];
+                if (x->deep) v = (v | x->out->cpu[ytile(at + 1, row, x->pitch)] << 8) >> 6;
+                if (fputc(v & 255, out) == EOF || (x->deep && fputc(v >> 8, out) == EOF)) die("cannot write output");
+            }
     }
 }
 
@@ -509,15 +512,16 @@ struct Av1Dec { Av1 p; Surface pool[SURFACES], *slot[AV1_REFS]; Mem *bits; int o
 static Av1Dec *st;                                       // the stream being decoded
 
 // a surface no reference slot holds, sized for this frame (a buffer of another size is left to the exit of the process)
-static Surface *fresh(const Av1Frame *f) {
+static Surface *fresh(const Av1Frame *f, int deep) {
     for (int i = 0; i < SURFACES; i++) {
         Surface *x = &st->pool[i];
         int held = 0;
         for (int k = 0; k < AV1_REFS; k++) held |= st->slot[k] == x;
         if (held) continue;
-        if (x->width != f->width || x->height != f->height) {
+        if (x->width != f->width || x->height != f->height || x->deep != deep) {
             int rows = (f->height + 127) & ~127;                             // whole superblocks
-            x->pitch = (f->width + 127) & ~127;
+            x->pitch = ((f->width << deep) + 127) & ~127;                    // bytes
+            x->deep = deep;
             x->uv_rows = rows;
             release(x->out);
             x->out = mem((size_t)x->pitch * (rows + rows / 2 + 32));
@@ -536,8 +540,8 @@ static Surface *fresh(const Av1Frame *f) {
 
 static void check(const Av1 *p) {
     const Av1Frame *f = &p->frame;
-    if (f->intrabc || p->seq.bit_depth != 8 || p->seq.mono || !p->seq.sub_x || !p->seq.sub_y || f->width != f->upscaled_width)
-        die("unsupported: only 8 bit 4:2:0 without superres or intra block copy");
+    if (f->intrabc || (p->seq.bit_depth != 8 && p->seq.bit_depth != 10) || p->seq.mono || !p->seq.sub_x || !p->seq.sub_y || f->width != f->upscaled_width)
+        die("unsupported: only 8 or 10 bit 4:2:0 without superres or intra block copy");
     if (p->tiles != f->tile_cols * f->tile_rows || f->width > 4096 || f->height > 4096) die("unsupported: tiles or size");
 }
 
@@ -598,7 +602,7 @@ static Surface *decode(Av1 *p, const uint8_t *packet, uint32_t len, int send) {
     const Av1Frame *f = &p->frame;
     check(p);
     Picture pic = {{0}};
-    pic.ref[0] = fresh(f);
+    pic.ref[0] = fresh(f, p->seq.bit_depth > 8);
     for (int r = 1; !f->intra && r < 8; r++)
         if (!(pic.ref[r] = st->slot[f->ref_index[r - 1]]) || pic.ref[r]->order_hint != f->order_hints[r])
             die("reference missing, or not the one the parser means");
@@ -677,9 +681,9 @@ const char *av1dec_start(Av1Dec **out, const uint8_t *cdf, const uint8_t *config
     size_t pos = 0;
     const char *why = 0;
     if (size && av1_next(&d->p, config, size, &pos) != AV1_OK) why = "bad configuration record";
-    else if (d->p.have_seq && (d->p.seq.film_grain || d->p.seq.bit_depth != 8 || d->p.seq.mono ||
+    else if (d->p.have_seq && (d->p.seq.film_grain || d->p.seq.bit_depth > 10 || d->p.seq.mono ||
                                !d->p.seq.sub_x || !d->p.seq.sub_y))
-        why = "only 8 bit 4:2:0 without film grain";
+        why = "only 8 or 10 bit 4:2:0 without film grain";
     if (why) { free(d); return why; }
     jmp_buf env;
     if (setjmp(env)) { trap = 0; dead = 1; free(d); return trapped; }
@@ -718,7 +722,7 @@ const char *av1dec_decode(Av1Dec *d, const uint8_t *packet, size_t len, Av1Pictu
     }
     trap = 0;
     const Surface *x = shown ? shown : last;     // a sample with only a hidden frame still gets a picture (as ArcXe)
-    if (x) *out = (Av1Picture){x->out->cpu, x->pitch, x->uv_rows, x->width, x->height};
+    if (x) *out = (Av1Picture){x->out->cpu, x->pitch, x->uv_rows, x->width, x->height, x->deep};
     return 0;
 }
 
@@ -732,7 +736,7 @@ void av1dec_stop(Av1Dec *d) {
 
 void av1dec_nv12(const Av1Picture *p, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride) {
     for (int plane = 0; plane < 2; plane++) {
-        int w = plane ? (p->width + 1) / 2 * 2 : p->width, h = plane ? (p->height + 1) / 2 : p->height;
+        int w = (plane ? (p->width + 1) / 2 * 2 : p->width) << p->deep, h = plane ? (p->height + 1) / 2 : p->height;
         for (int row = 0; row < h; row++) {
             uint8_t *to = plane ? uv + row * uv_stride : y + row * y_stride;
             for (int i = 0; i < w; i += 16)      // 16 bytes in a row lie together in a Y tile

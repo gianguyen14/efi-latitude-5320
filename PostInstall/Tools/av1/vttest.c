@@ -28,8 +28,17 @@ static void got(void *a, void *b, OSStatus status, VTDecodeInfoFlags flags, CVIm
         size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane > 0);
         size_t w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image);
         if (plane) w = (w + 1) / 2, h = (h + 1) / 2;
+        OSType format = CVPixelBufferGetPixelFormatType(image);
+        int deep = format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                   format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
         for (size_t y = 0; y < h; y++)
-            for (size_t x = 0; x < w; x++) fputc(p[y * stride + (plane ? 2 * x + plane - 1 : x)], out);
+            for (size_t x = 0; x < w; x++) {
+                size_t at = plane ? 2 * x + plane - 1 : x;
+                if (!deep) { fputc(p[y * stride + at], out); continue; }
+                int v = ((const uint16_t *)(p + y * stride))[at] >> 6;       // written as yuv420p10le
+                fputc(v & 255, out);
+                fputc(v >> 8, out);
+            }
     }
     CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
 }

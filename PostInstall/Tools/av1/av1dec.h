@@ -3,7 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct { const uint8_t *base; int pitch, uv_rows, width, height; } Av1Picture;   // Y tiled NV12, base 0: none
+// Y tiled NV12, or P010 when deep (10 bit); pitch in bytes; base 0: no picture
+typedef struct { const uint8_t *base; int pitch, uv_rows, width, height, deep; } Av1Picture;
 
 // cdf: the four default table sets cdfgen writes; config: the OBUs of the av1C record (may be empty)
 typedef struct Av1Dec Av1Dec;

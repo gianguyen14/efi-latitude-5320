@@ -61,7 +61,7 @@ static OSStatus start(CMBaseObjectRef o, void *session, CMVideoFormatDescription
     if (!record || CFGetTypeID(record) != CFDataGetTypeID() || CFDataGetLength(record) < 4)
         return kVTVideoDecoderUnsupportedDataFormatErr;
     const uint8_t *r = CFDataGetBytePtr(record);
-    if (r[1] >> 5 || r[2] & 0x70 || (r[2] & 0x0c) != 0x0c)         // main profile, 8 bit, colour, 4:2:0
+    if (r[1] >> 5 || r[2] & 0x30 || (r[2] & 0x0c) != 0x0c)         // main profile, 8 or 10 bit, colour, 4:2:0
         return kVTVideoDecoderUnsupportedDataFormatErr;
     pthread_mutex_lock(&lock);
     av1dec_stop(d->av1);
@@ -72,8 +72,12 @@ static OSStatus start(CMBaseObjectRef o, void *session, CMVideoFormatDescription
     d->session = session;
     d->width = size.width;
     d->height = size.height;
-    d->format = full == kCFBooleanTrue ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                                       : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (r[2] & 0x40)
+        d->format = full == kCFBooleanTrue ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+                                           : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    else
+        d->format = full == kCFBooleanTrue ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                           : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
     CFDictionaryRef a = attributes(d->format, d->width, d->height);
     OSStatus err = VTDecoderSessionSetPixelBufferAttributes(session, a);
     CFRelease(a);

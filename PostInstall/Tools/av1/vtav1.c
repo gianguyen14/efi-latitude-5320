@@ -35,9 +35,9 @@ extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode, CFDictionaryRef,
 extern OSStatus VTDecoderSessionSetPixelBufferAttributes(void *, CFDictionaryRef);
 extern OSStatus VTDecoderSessionEmitDecodedFrame(void *, void *, OSStatus, VTDecodeInfoFlags, CVImageBufferRef);
 
-typedef struct { void *session; int owner, width, height; OSType format; } Dec;
+typedef struct { void *session; Av1Dec *av1; int width, height; OSType format; } Dec;
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;       // av1dec is one stream, one thread
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;       // av1dec takes one thread at a time
 static uint8_t cdf[4 * 15104];
 
 static CFDictionaryRef attributes(OSType format, int width, int height) {
@@ -64,9 +64,8 @@ static OSStatus start(CMBaseObjectRef o, void *session, CMVideoFormatDescription
     if (r[1] >> 5 || r[2] & 0x70 || (r[2] & 0x0c) != 0x0c)         // main profile, 8 bit, colour, 4:2:0
         return kVTVideoDecoderUnsupportedDataFormatErr;
     pthread_mutex_lock(&lock);
-    if (d->owner) av1dec_stop();
-    const char *why = av1dec_start(cdf, r + 4, CFDataGetLength(record) - 4, size.width, size.height);
-    d->owner = !why;
+    av1dec_stop(d->av1);
+    const char *why = av1dec_start(&d->av1, cdf, r + 4, CFDataGetLength(record) - 4, size.width, size.height);
     pthread_mutex_unlock(&lock);
     if (why) { fprintf(stderr, "vtav1: not taken: %s\n", why); return kVTVideoDecoderNotAvailableNowErr; }
     CFTypeRef full = CMFormatDescriptionGetExtension(fd, kCMFormatDescriptionExtension_FullRangeVideo);
@@ -91,9 +90,9 @@ static OSStatus decode(CMBaseObjectRef o, void *frame, CMSampleBufferRef sample,
     OSStatus status = kVTVideoDecoderBadDataErr;
     VTDecodeInfoFlags info = 0;
     pthread_mutex_lock(&lock);
-    if (data && d->owner && !CMBlockBufferCopyDataBytes(block, 0, n, data)) {
+    if (data && d->av1 && !CMBlockBufferCopyDataBytes(block, 0, n, data)) {
         Av1Picture p;
-        const char *why = av1dec_decode(data, n, &p);
+        const char *why = av1dec_decode(d->av1, data, n, &p);
         if (why) fprintf(stderr, "vtav1: %s\n", why);
         else if (!p.base || flags & kVTDecodeFrame_DoNotOutputFrame) status = noErr, info = kVTDecodeInfo_FrameDropped;
         else {
@@ -121,7 +120,7 @@ static OSStatus decode(CMBaseObjectRef o, void *frame, CMSampleBufferRef sample,
 static Boolean accepts(CMBaseObjectRef o, CMFormatDescriptionRef fd) {
     Dec *d = CMBaseObjectGetDerivedStorage(o);
     CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(fd);
-    return d->owner && CMFormatDescriptionGetMediaSubType(fd) == 'av01' && size.width == d->width && size.height == d->height;
+    return d->av1 && CMFormatDescriptionGetMediaSubType(fd) == 'av01' && size.width == d->width && size.height == d->height;
 }
 
 // the one property: browsers go back to their own software decoder unless this says yes
@@ -144,8 +143,8 @@ static OSStatus property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef a, v
 static void finalize(CMBaseObjectRef o) {
     Dec *d = CMBaseObjectGetDerivedStorage(o);
     pthread_mutex_lock(&lock);
-    if (d->owner) av1dec_stop();
-    d->owner = 0;
+    av1dec_stop(d->av1);
+    d->av1 = 0;
     pthread_mutex_unlock(&lock);
 }
 static OSStatus invalidate(CMBaseObjectRef o) { finalize(o); return noErr; }

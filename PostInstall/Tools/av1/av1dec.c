@@ -2,8 +2,8 @@
 //   ./av1dec file.ivf cdf.bin                      builds every frame's batches, submits nothing (AV1_DUMP=1 prints them)
 //   ./av1dec file.ivf cdf.bin out.yuv [frames]     submits them and writes the shown frames as I420
 // Command contents after Mesa's anv_av1_decode_video_tile and intel/media-driver's Gen12 AV1 decoder (both MIT);
-// submission after XeVP9 (MIT), see avdsend.c. 8 bit 4:2:0, no superres, no intra block copy, no film grain, no
-// segmentation on inter frames. Only for AppleIntelTGLGraphicsVADriver 16.0.32, checked before use.
+// submission after XeVP9 (MIT), see avdsend.c. 8 bit 4:2:0, no superres, no intra block copy, no film grain.
+// Only for AppleIntelTGLGraphicsVADriver 16.0.32, checked before use.
 #include <dlfcn.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -72,9 +72,30 @@ static void address(uint32_t *c, int bit, int width, const Mem *m, int write) {
 #define BUF(c, name, m, mocs, write) do { address(c, AVP_PIPE_BUF_ADDR_STATE__##name##Address, m, write); \
     SET(c, AVP_PIPE_BUF_ADDR_STATE__##name##AddressAttributes_MOCS, mocs); } while (0)
 
+static struct spare { Mem *m; struct spare *next; } *spares;
+static int buffers;
+static size_t buffer_bytes;
+// ponytail: freed buffers are kept and reused, never returned to the driver; find its release call if the pool grows
+static void release(Mem *m) {
+    if (!m) return;
+    struct spare *x = malloc(sizeof *x);
+    if (x) *x = (struct spare){m, spares}, spares = x;
+}
 static Mem *mem(size_t size) {
+    size = (size + 4095) & ~(size_t)4095;
+    struct spare **best = 0;
+    for (struct spare **x = &spares; *x; x = &(*x)->next)
+        if ((*x)->m->size >= size && (*x)->m->size <= 2 * size && (!best || (*x)->m->size < (*best)->m->size)) best = x;
+    if (best) {
+        struct spare *x = *best;
+        Mem *m = x->m;
+        *best = x->next;
+        free(x);
+        memset(m->cpu, 0, m->size);
+        return m;
+    }
     Mem *m = calloc(1, sizeof *m);
-    m->size = (size + 4095) & ~(size_t)4095;
+    m->size = size;
     m->b.count = 1;
     m->b.size = (uint32_t)m->size;
     int r = ((int (*)(void *, Buffer *))(drv + AT_ALLOC))(device, &m->b);
@@ -83,6 +104,8 @@ static Mem *mem(size_t size) {
     m->cpu = (uint8_t *)m->b.e[0].cpu;
     if (!m->id) die("buffer without id");
     memset(m->cpu, 0, m->size);
+    buffers++;
+    buffer_bytes += m->size;
     return m;
 }
 
@@ -115,8 +138,10 @@ static void scratch_all(void) {
 typedef struct {
     Mem *out, *mv, *cdf;                                    // Y tiled NV12, motion vectors, CDF tables it leaves behind
     int pitch, uv_rows, width, height, mi_cols, mi_rows, type, order_hint, order_hints[8];
+    Mem *seg; int has_seg;                                  // segment map, made when a frame first needs one
 } Surface;
-typedef struct { Surface *ref[8]; Mem *cdf_in, *bits; } Picture;     // ref[0] is the frame being decoded
+// ref[0] is the frame being decoded; seg_in: the primary reference's segment map, when this frame predicts from or keeps it
+typedef struct { Surface *ref[8]; Mem *cdf_in, *bits, *seg_in; int seg_zero; } Picture;
 
 static int distance(const Av1Seq *q, int a, int b) {        // 5.9.2 get_relative_dist
     if (!q->order_hint) return 0;
@@ -214,8 +239,11 @@ static void frame_state(const Av1 *p, const Picture *pic) {
         BUF(c, CDFTablesInitializationBuffer, pic->cdf_in, MOCS_IMG, 0);
         if (!f->disable_frame_end_update_cdf) BUF(c, CDFTablesBackwardAdaptationBuffer, pic->ref[0]->cdf, MOCS_IMG, 1);
         else SET(c, AVP_PIPE_BUF_ADDR_STATE__CDFTablesBackwardAdaptationBufferAddressAttributes_MOCS, MOCS_IMG);
-        SET(c, AVP_PIPE_BUF_ADDR_STATE__AV1SegmentIDReadBufferAddressAttributes_MOCS, MOCS_IMG);
-        SET(c, AVP_PIPE_BUF_ADDR_STATE__AV1SegmentIDWriteBufferAddressAttributes_MOCS, MOCS_IMG);
+        // intel/media-driver binds the map to read when the frame uses the previous one, to write when it codes a new one
+        if (pic->seg_in) BUF(c, AV1SegmentIDReadBuffer, pic->seg_in, MOCS_IMG, 0);
+        else SET(c, AVP_PIPE_BUF_ADDR_STATE__AV1SegmentIDReadBufferAddressAttributes_MOCS, MOCS_IMG);
+        if (f->seg_enabled && f->seg_update_map) BUF(c, AV1SegmentIDWriteBuffer, pic->ref[0]->seg, MOCS_IMG, 1);
+        else SET(c, AVP_PIPE_BUF_ADDR_STATE__AV1SegmentIDWriteBufferAddressAttributes_MOCS, MOCS_IMG);
         SET(c, AVP_PIPE_BUF_ADDR_STATE__DecodedFrameStatusErrorBufferAddressAttributes_MOCS, MOCS_IMG);
         BUF(c, DecodedBlockDataStreamoutBuffer, s.dbd, MOCS_DF, 1);
     }
@@ -255,6 +283,9 @@ static void frame_state(const Av1 *p, const Picture *pic) {
         SET(c, AVP_PIC_STATE__SegmentationUpdateMapFlag, f->seg_update_map);
         SET(c, AVP_PIC_STATE__PreSkipSegmentIDFlag, f->seg_preskip);
         SET(c, AVP_PIC_STATE__LastActiveSegmentSegmentID, f->seg_last_active);
+        SET(c, AVP_PIC_STATE__SegmentMapisZeroFlag, pic->seg_zero);
+        SET(c, AVP_PIC_STATE__SegmentIDBufferStreamInEnableFlag, pic->seg_in != 0);
+        SET(c, AVP_PIC_STATE__SegmentIDBufferStreamOutEnableFlag, f->seg_enabled && f->seg_update_map);
         SET(c, AVP_PIC_STATE__DeltaQPresentFlag, f->delta_q_present);
         SET(c, AVP_PIC_STATE__DeltaQRes, f->delta_q_res);
         SET(c, AVP_PIC_STATE__FrameCodedLosslessMode, f->coded_lossless);
@@ -329,6 +360,11 @@ static void frame_state(const Av1 *p, const Picture *pic) {
         SET(c, AVP_SEGMENT_STATE__SegmentDeltaQindex, f->s.feature_data[i][0]);
         SET(c, AVP_SEGMENT_STATE__SegmentBlockSkipFlag, f->s.feature_data[i][6]);
         SET(c, AVP_SEGMENT_STATE__SegmentBlockGlobalMVFlag, f->s.feature_data[i][7]);
+        SET(c, AVP_SEGMENT_STATE__SegmentDeltaLoopFilterLevelLumaVertical, f->s.feature_data[i][1]);
+        SET(c, AVP_SEGMENT_STATE__SegmentDeltaLoopFilterLevelLumaHorizontal, f->s.feature_data[i][2]);
+        SET(c, AVP_SEGMENT_STATE__SegmentDeltaLoopFilterLevelChromaU, f->s.feature_data[i][3]);
+        SET(c, AVP_SEGMENT_STATE__SegmentDeltaLoopFilterLevelChromaV, f->s.feature_data[i][4]);
+        SET(c, AVP_SEGMENT_STATE__SegmentReferenceFrame, f->s.feature_data[i][5]);
         SET(c, AVP_SEGMENT_STATE__SegmentLosslessFlag, f->lossless[i]);
         int flat = f->lossless[i] || !f->qmatrix;
         SET(c, AVP_SEGMENT_STATE__SegmentLumaYQMLevel, flat ? 15 : f->qm_y);
@@ -469,25 +505,28 @@ static void write_i420(const Surface *x, FILE *out) {
     }
 }
 
-static Surface pool[SURFACES], *slot[AV1_REFS];
+struct Av1Dec { Av1 p; Surface pool[SURFACES], *slot[AV1_REFS]; Mem *bits; int over; };
+static Av1Dec *st;                                       // the stream being decoded
 
 // a surface no reference slot holds, sized for this frame (a buffer of another size is left to the exit of the process)
 static Surface *fresh(const Av1Frame *f) {
     for (int i = 0; i < SURFACES; i++) {
-        Surface *x = &pool[i];
+        Surface *x = &st->pool[i];
         int held = 0;
-        for (int k = 0; k < AV1_REFS; k++) held |= slot[k] == x;
+        for (int k = 0; k < AV1_REFS; k++) held |= st->slot[k] == x;
         if (held) continue;
         if (x->width != f->width || x->height != f->height) {
             int rows = (f->height + 127) & ~127;                             // whole superblocks
             x->pitch = (f->width + 127) & ~127;
             x->uv_rows = rows;
+            release(x->out);
             x->out = mem((size_t)x->pitch * (rows + rows / 2 + 32));
-            x->mv = mem(1 << 20);
+            if (!x->mv) x->mv = mem(1 << 20);
             if (!x->cdf) x->cdf = mem(2 * CDF_BYTES);
         }
         x->width = f->width; x->height = f->height; x->mi_cols = f->mi_cols; x->mi_rows = f->mi_rows;
         x->type = f->type; x->order_hint = f->order_hint;
+        x->has_seg = 0;
         memcpy(x->order_hints, f->order_hints, sizeof x->order_hints);
         return x;
     }
@@ -499,14 +538,13 @@ static void check(const Av1 *p) {
     const Av1Frame *f = &p->frame;
     if (f->intrabc || p->seq.bit_depth != 8 || p->seq.mono || !p->seq.sub_x || !p->seq.sub_y || f->width != f->upscaled_width)
         die("unsupported: only 8 bit 4:2:0 without superres or intra block copy");
-    if (!f->intra && f->seg_enabled) die("unsupported: segmentation on an inter frame");
     if (p->tiles != f->tile_cols * f->tile_rows || f->width > 4096 || f->height > 4096) die("unsupported: tiles or size");
 }
 
 // the engine: one context of the driver and the buffers every stream shares
 static uint8_t *o;
 static void *queue;
-static Mem *defaults[4], *bits, *fence_mem;
+static Mem *defaults[4], *fence_mem;
 static uint32_t marker = MAGIC;
 static int frames, quiet, dead, dump;
 
@@ -562,15 +600,28 @@ static Surface *decode(Av1 *p, const uint8_t *packet, uint32_t len, int send) {
     Picture pic = {{0}};
     pic.ref[0] = fresh(f);
     for (int r = 1; !f->intra && r < 8; r++)
-        if (!(pic.ref[r] = slot[f->ref_index[r - 1]]) || pic.ref[r]->order_hint != f->order_hints[r])
+        if (!(pic.ref[r] = st->slot[f->ref_index[r - 1]]) || pic.ref[r]->order_hint != f->order_hints[r])
             die("reference missing, or not the one the parser means");
     // CDF tables to start from: defaults for the quantiser, or what the primary reference frame left
     if (f->primary_ref == 7) pic.cdf_in = defaults[f->base_q <= 20 ? 0 : f->base_q <= 60 ? 1 : f->base_q <= 120 ? 2 : 3];
-    else if (slot[f->ref_index[f->primary_ref]]) pic.cdf_in = slot[f->ref_index[f->primary_ref]]->cdf;
+    else if (st->slot[f->ref_index[f->primary_ref]]) pic.cdf_in = st->slot[f->ref_index[f->primary_ref]]->cdf;
     else die("primary reference never decoded");
-    if (!bits || bits->size < len) bits = mem((size_t)len * 2 + 65536);
-    memcpy(bits->cpu, packet, len);
-    pic.bits = bits;
+    if (!st->bits || st->bits->size < len) { release(st->bits); st->bits = mem((size_t)len * 2 + 65536); }
+    memcpy(st->bits->cpu, packet, len);
+    pic.bits = st->bits;
+    if (f->seg_enabled) {
+        Surface *x = pic.ref[0];
+        if (!x->seg) x->seg = mem(64 * 64 * 64);                              // a cacheline per superblock, 4096x4096
+        if (!f->seg_update_map || f->seg_temporal) {
+            const Surface *from = f->primary_ref == 7 ? 0 : st->slot[f->ref_index[f->primary_ref]];
+            if (from && from->has_seg && from->mi_cols == x->mi_cols && from->mi_rows == x->mi_rows) pic.seg_in = from->seg;
+            else pic.seg_zero = 1;
+        }
+        // a map that is kept is copied, so that every surface owns its own (the engine has finished with it)
+        if (!f->seg_update_map && pic.seg_in) memcpy(x->seg->cpu, pic.seg_in->cpu, x->seg->size);
+        else if (!f->seg_update_map) memset(x->seg->cpu, 0, x->seg->size);
+        x->has_seg = f->seg_update_map || pic.seg_in != 0;
+    }
     // a frame that does not adapt its tables backwards leaves the ones it started from
     if (f->disable_frame_end_update_cdf) memcpy(pic.ref[0]->cdf->cpu, pic.cdf_in->cpu, CDF_BYTES);
 
@@ -610,58 +661,60 @@ static Surface *decode(Av1 *p, const uint8_t *packet, uint32_t len, int send) {
         }
     }
     frames++;
-    for (int k = 0; k < AV1_REFS; k++) if (f->refresh >> k & 1) slot[k] = pic.ref[0];
+    for (int k = 0; k < AV1_REFS; k++) if (f->refresh >> k & 1) st->slot[k] = pic.ref[0];
     return pic.ref[0];
 }
 
-// ---- one stream at a time, inside another program --------------------------------------------------------------
-static Av1 stream;
-static int open_, live, dry;
+// ---- streams inside another program ----------------------------------------------------------------------------
+static int open_, dry;
 
-const char *av1dec_start(const uint8_t *cdf, const uint8_t *config, size_t size, int width, int height) {
+const char *av1dec_start(Av1Dec **out, const uint8_t *cdf, const uint8_t *config, size_t size, int width, int height) {
+    *out = 0;
     if (dead) return "the video engine failed earlier in this process";
-    if (live) return "another stream is being decoded";      // ponytail: one set of surfaces; per stream state when needed
     if (width < 16 || height < 16 || width > 4096 || height > 4096) return "size";
-    memset(&stream, 0, sizeof stream);
-    memset(slot, 0, sizeof slot);
+    Av1Dec *d = calloc(1, sizeof *d);
+    if (!d) return "no memory";
     size_t pos = 0;
-    if (size && av1_next(&stream, config, size, &pos) != AV1_OK) return "bad configuration record";
-    if (stream.have_seq && (stream.seq.film_grain || stream.seq.bit_depth != 8 || stream.seq.mono ||
-                            !stream.seq.sub_x || !stream.seq.sub_y))
-        return "only 8 bit 4:2:0 without film grain";
+    const char *why = 0;
+    if (size && av1_next(&d->p, config, size, &pos) != AV1_OK) why = "bad configuration record";
+    else if (d->p.have_seq && (d->p.seq.film_grain || d->p.seq.bit_depth != 8 || d->p.seq.mono ||
+                               !d->p.seq.sub_x || !d->p.seq.sub_y))
+        why = "only 8 bit 4:2:0 without film grain";
+    if (why) { free(d); return why; }
     jmp_buf env;
-    if (setjmp(env)) { trap = 0; dead = 1; return trapped; }
+    if (setjmp(env)) { trap = 0; dead = 1; free(d); return trapped; }
     trap = &env;
     quiet = !getenv("AV1_LOG");
     dry = getenv("AV1_DRY") != 0;
     if (!open_) { engine_open(width, height, cdf); open_ = 1; }
     trap = 0;
-    live = 1;
+    *out = d;
     return 0;
 }
 
-const char *av1dec_decode(const uint8_t *packet, size_t len, Av1Picture *out) {
+const char *av1dec_decode(Av1Dec *d, const uint8_t *packet, size_t len, Av1Picture *out) {
     memset(out, 0, sizeof *out);
-    if (!live || dead) return "no decoder";
+    if (d->over || dead) return "no decoder";
     jmp_buf env;
-    if (setjmp(env)) { trap = 0; live = 0; return trapped; }   // parser and slots are stale now: the stream is over
+    if (setjmp(env)) { trap = 0; d->over = 1; return trapped; }   // parser and slots are stale now: the stream is over
     trap = &env;
+    st = d;
     const Surface *shown = 0, *last = 0;
     for (size_t pos = 0;;) {
-        int got = av1_next(&stream, packet, len, &pos);
+        int got = av1_next(&d->p, packet, len, &pos);
         if (got == AV1_OK) break;
         if (got < 0) die("cannot parse, or film grain");
-        const Av1Frame *f = &stream.frame;
+        const Av1Frame *f = &d->p.frame;
         if (got == AV1_SHOWN) {
-            Surface *x = slot[f->show_index];
+            Surface *x = d->slot[f->show_index];
             if (!x) die("shows a frame never decoded");
-            for (int k = 0; f->type == AV1_KEY && k < AV1_REFS; k++) slot[k] = x;
+            for (int k = 0; f->type == AV1_KEY && k < AV1_REFS; k++) d->slot[k] = x;
             shown = x;
         } else {
-            last = decode(&stream, packet, (uint32_t)len, !dry);
+            last = decode(&d->p, packet, (uint32_t)len, !dry);
             if (f->show) shown = last;
         }
-        av1_done(&stream);
+        av1_done(&d->p);
     }
     trap = 0;
     const Surface *x = shown ? shown : last;     // a sample with only a hidden frame still gets a picture (as ArcXe)
@@ -669,7 +722,13 @@ const char *av1dec_decode(const uint8_t *packet, size_t len, Av1Picture *out) {
     return 0;
 }
 
-void av1dec_stop(void) { live = 0; }
+void av1dec_stop(Av1Dec *d) {
+    if (!d) return;
+    for (int i = 0; i < SURFACES; i++) { release(d->pool[i].out); release(d->pool[i].mv); release(d->pool[i].cdf); release(d->pool[i].seg); }
+    release(d->bits);
+    free(d);
+    if (!quiet) printf("stream closed: %d buffers, %zu MB held by this process\n", buffers, buffer_bytes >> 20);
+}
 
 void av1dec_nv12(const Av1Picture *p, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride) {
     for (int plane = 0; plane < 2; plane++) {
@@ -701,6 +760,7 @@ int main(int argc, char **argv) {
     const Av1Frame *first = &p.frame;
 
     engine_open(first->width, first->height, cdf);
+    if (!(st = calloc(1, sizeof *st))) die("no memory");
     int shown = 0;
     memset(&p, 0, sizeof p);
     for (size_t at = 32; at + 12 <= size && shown < limit; at += 12 + len) {
@@ -713,11 +773,11 @@ int main(int argc, char **argv) {
             if (got < 0) die("cannot parse, or film grain");
             const Av1Frame *f = &p.frame;
             if (got == AV1_SHOWN) {
-                Surface *x = slot[f->show_index];
+                Surface *x = st->slot[f->show_index];
                 if (!x) die("shows a frame never decoded");
                 if (out) write_i420(x, out);
                 printf("shown again: slot %d (output %d)\n", f->show_index, shown++);
-                for (int k = 0; f->type == AV1_KEY && k < AV1_REFS; k++) slot[k] = x;
+                for (int k = 0; f->type == AV1_KEY && k < AV1_REFS; k++) st->slot[k] = x;
                 av1_done(&p);
                 continue;
             }

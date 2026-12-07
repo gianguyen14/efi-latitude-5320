@@ -9,8 +9,8 @@
 // maps, texture view pools, empty MTL4Archive.
 // Tile kernels: this device has no tile shaders, so imageblock tile kernels in source libraries are rewritten as compute
 // kernels over the attachments (see tileToCompute).
-// Tensors: kernel arguments and argument buffers (read, write, extents, slice) and MetalPerformancePrimitives matmul2d
-// (float and half, not cooperative accumulate, no convolution2d); no 4 bit types.
+// Tensors: kernel arguments and argument buffers (read, write, extents, slice) and MetalPerformancePrimitives matmul2d and
+// convolution2d (tensorops.metal; device memory tensors, no cooperative tensors). No 4 bit types: no compiler here has them.
 // No machine learning encoder: it would run on MPSGraph, whose matrix product gives zeros or crashes on this GPU.
 // Not possible or not done on this driver and compiler: sparse resources (answered NO), depth
 // bounds test (ignored), explicit tile layouts and multisampled imageblocks; the compiler crashes building moving curves

@@ -17,6 +17,8 @@ mv "$macos/impostor.dylib" "$macos/impostor_xe.dylib" || exit 1
 install_name_tool -id @loader_path/impostor_xe.dylib "$macos/impostor_xe.dylib" 2>/dev/null || exit 1
 codesign -f -s - "$macos/impostor_xe.dylib" || exit 1
 (cd "$here" && xxd -i builtins.ll) > "$tmp/builtins.inc" || exit 1
+xcrun metal -std=metal4.0 -O2 -S -emit-llvm "$here/tensorops.metal" -o "$tmp/tensorops.ll" || exit 1
+(cd "$tmp" && xxd -i tensorops.ll) > "$tmp/tensorops.inc" || exit 1
 clang++ -std=c++17 -fobjc-arc -O2 -I "$tmp" -I "$here" -c "$here/wexlink.mm" -o "$tmp/wexlink.o" || exit 1
 clang -fobjc-arc -O2 -DWEXNATIVE -DWEXDRIVER -I "$here" -c "$here/rtshim.m" -o "$tmp/rtshim.o" || exit 1
 clang -fobjc-arc -O2 -Wall -c "$here/meshdraw.m" -o "$tmp/meshdraw.o" || exit 1

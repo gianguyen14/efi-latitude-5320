@@ -8,6 +8,8 @@ SAMPLE=${SAMPLE:-$HOME/gpu-tools/apple-rt-sample}
 out=${OUT:-$(mktemp -d /tmp/rtnative.XXXXXX)}
 [ -n "${OUT:-}" ] || trap 'rm -rf "$out"' EXIT
 (cd "$here" && xxd -i builtins.ll) > "$out/builtins.inc" || exit 1
+xcrun metal -std=metal4.0 -O2 -S -emit-llvm "$here/tensorops.metal" -o "$out/tensorops.ll" || exit 1
+(cd "$out" && xxd -i tensorops.ll) > "$out/tensorops.inc" || exit 1
 clang++ -std=c++17 -fobjc-arc -O2 -I "$out" -I "$here" -framework Foundation "$here/wexlink.mm" "$here/wexlink_main.mm" -lz -o "$out/wexlink" || exit 1
 swiftc -O "$here/dump.swift" -o "$out/dump" || exit 1
 for c in many query inst box render primdata primgeo motion curve all vis pack; do

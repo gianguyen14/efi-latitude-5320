@@ -644,6 +644,31 @@ static int linkedBinary(void) { return called(1); }
 static int linkedAdded(void) { return called(2); }
 static int linkedOwn(void) { return called(3); }
 
+// a tile kernel with no imageblock: it counts the threads of its tile in threadgroup memory, from a library made by the device
+// (as a .metallib is: nothing to rewrite), between two draws of a pass
+static int tilePlain(void) {
+    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "kernel void count(threadgroup uint *m [[threadgroup(0)]], device uint *o [[buffer(0)]], uint i [[thread_index_in_threadgroup]], uint2 g [[threadgroup_position_in_grid]]) {\n"
+        "    m[i] = 1; threadgroup_barrier(mem_flags::mem_threadgroup); if (i) return; const uint n = 256; uint s = 0; for (uint k = 0; k < n; k++) s += m[k]; o[g.y * 4 + g.x] = s; }\n";
+    NSError *e = nil; id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e];
+    MTL4TileRenderPipelineDescriptor *d = [MTL4TileRenderPipelineDescriptor new];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"count"; d.tileFunctionDescriptor = f;
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm; d.threadgroupSizeMatchesTileSize = YES;
+    id<MTLRenderPipelineState> tile = [compiler newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e];
+    if (!tile) { printf("tileplain: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    id<MTLTexture> t = target(MTLPixelFormatRGBA8Unorm, MTLTextureUsageRenderTarget);
+    id<MTLBuffer> red = vec4(1, 0, 0), green = vec4(0, 1, 0), out = buf(16 * 4); memset(out.contents, 0, 16 * 4);
+    id<MTL4ArgumentTable> tab = table(), tt = table(); [tab setAddress:red.gpuAddress atIndex:0]; [tt setAddress:out.gpuAddress atIndex:0];
+    id<MTLRenderPipelineState> draw = rpso(@"vfull");
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:pass(t, nil)];
+    [en setRenderPipelineState:draw]; [en setArgumentTable:tab atStages:MTLRenderStageVertex | MTLRenderStageFragment]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [en setRenderPipelineState:tile]; [en setArgumentTable:tt atStages:MTLRenderStageTile]; [en setThreadgroupMemoryLength:1024 offset:0 atIndex:0]; [en dispatchThreadsPerTile:MTLSizeMake(16, 16, 1)];
+    [en setRenderPipelineState:draw]; [tab setAddress:green.gpuAddress atIndex:0]; [en setScissorRect:(MTLScissorRect){0, 0, 32, 64}]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [en endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1; int bad = 0; const uint32_t *o = out.contents; for (int i = 0; i < 16; i++) CHECK(o[i] == 256);
+    return bad + pixels(t, ^int(int x, int y, const uint8_t *p) { return x < 32 ? (p[0] == 0 && p[1] == 255) : (p[0] == 255 && p[1] == 0); });
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -658,7 +683,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"draw", drawFull}, {"tables", tableChanges}, {"depth", depthCase}, {"indexed", indexed}, {"idraw", indirectDraw}, {"mixed", renderThenCompute}, {"layer", layerCase}, {"mesh", meshCase},
         {"threads", threadsCase}, {"threadsgpu", threadsGpu}, {"counters", counters}, {"meshres", meshResidency}, {"tile", tileCase}, {"tileshadow", tileShadow}, {"tileint", tileInt}, {"archive", archiveCase}, {"accel", accel}, {"ids", idsInBuffer},
         {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase},
-        {"linked", linkedStatic}, {"binary", linkedBinary}, {"addbinary", linkedAdded}, {"samelib", linkedOwn}};
+        {"linked", linkedStatic}, {"binary", linkedBinary}, {"addbinary", linkedAdded}, {"samelib", linkedOwn},
+        {"tileplain", tilePlain}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

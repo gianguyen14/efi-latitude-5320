@@ -5,7 +5,7 @@ static IMP origData;
 // anything to link at all? Names in a metallib's bitcode are plain bytes, so most libraries are passed over cheaply.
 static BOOL needsLink(NSData *in) {
     static const char *const marks[] = {
-        "air.intersect", "air.allocate_intersection_query", "_global_tensor", "air.tensor", "air.get_function_pointer_visible_function_table", "air.pack.unorm1x8",
+        "air.intersect", "air.allocate_intersection_query", "_global_tensor", "air.tensor", "__tensorops_impl", "air.get_function_pointer_visible_function_table", "air.pack.unorm1x8",
         "air.pack.unorm2x8", "air.pack.unorm1x16", "air.pack.unorm4x16", "air.pack.snorm1x8",
         "air.pack.snorm2x8", "air.pack.snorm1x16", "air.pack.snorm4x16", "air.unpack.unorm1x8",
         "air.unpack.unorm2x8", "air.unpack.unorm1x16", "air.unpack.unorm4x16", "air.unpack.snorm1x8",

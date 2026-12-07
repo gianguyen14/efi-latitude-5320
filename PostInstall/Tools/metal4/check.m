@@ -852,6 +852,52 @@ static int tensors(int boxed) {   // boxed: the two tensors are members of an ar
 static int tensorCase(void) { return tensors(0); }
 static int tensorBoxed(void) { return tensors(1); }
 
+// MetalPerformancePrimitives matmul2d. 0: one thread, float; 1: the same, accumulating, A transposed, half inputs; 2: a
+// simdgroup over slices; and in every one a tensor.slice() read in the kernel
+static id<MTLTensor> matrix(int cols, int rows, MTLTensorDataType type, id<MTLBuffer> __strong *data) {
+    NSInteger dim[2] = {cols, rows}; MTLTensorDescriptor *d = [MTLTensorDescriptor new]; d.dimensions = [[MTLTensorExtents alloc] initWithRank:2 values:dim];
+    d.dataType = type; d.usage = MTLTensorUsageCompute; *data = buf(cols * rows * 4); memset((*data).contents, 0, cols * rows * 4);
+    NSError *e = nil; id<MTLTensor> t = [*data newTensorWithDescriptor:d offset:0 error:&e]; if (!t) printf("matrix: %s\n", e.localizedDescription.UTF8String); return t;
+}
+static int matmulCase(int how) {
+    if (!getenv("WEXM4_MESH")) return -3;
+    NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\n#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "using namespace metal; using namespace mpp::tensor_ops;\n"
+        "kernel void mul(tensor<device %s, dextents<int, 2>> a [[buffer(0)]], tensor<device %s, dextents<int, 2>> b [[buffer(1)]], tensor<device float, dextents<int, 2>> c [[buffer(2)]]) {\n"
+        "    constexpr auto d = matmul2d_descriptor(16, 16, 16, %s, false, false, matmul2d_descriptor::mode::%s);\n"
+        "    matmul2d<d, %s> op; %s }\n",
+        how == 1 ? "half" : "float", how == 1 ? "half" : "float", how == 1 ? "true" : "false", how == 1 ? "multiply_accumulate" : "multiply", how == 2 ? "execution_simdgroup" : "execution_thread",
+        how == 2 ? "auto x = a.slice(0, 2); auto y = b.slice(1, 0); auto z = c.slice(1, 2); op.run(x, y, z);" : "op.run(a, b, c);"];
+    NSError *e = nil; id<MTLLibrary> l = [dev newLibraryWithSource:src options:nil error:&e];
+    id<MTLComputePipelineState> p = l ? [dev newComputePipelineStateWithFunction:[l newFunctionWithName:@"mul"] error:&e] : nil;
+    if (!p) { printf("matmul: %s\n", e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    enum { M = 7, N = 9, K = 16 };
+    id<MTLBuffer> ab, bb, cb_;
+    MTLTensorDataType in = how == 1 ? MTLTensorDataTypeFloat16 : MTLTensorDataTypeFloat32;
+    id<MTLTensor> a = how == 1 ? matrix(M, K, in, &ab) : matrix(K, M, in, &ab), b = matrix(N, K, in, &bb), c = matrix(N, M, MTLTensorDataTypeFloat32, &cb_);
+    float av[M * K], bv[N * K];
+    for (int i = 0; i < M * K; i++) { av[i] = (i * 7) % 5 - 2; if (how == 1) ((__fp16 *)ab.contents)[i] = av[i]; else ((float *)ab.contents)[i] = av[i]; }
+    for (int i = 0; i < N * K; i++) { bv[i] = (i * 3) % 7 - 3; if (how == 1) ((__fp16 *)bb.contents)[i] = bv[i]; else ((float *)bb.contents)[i] = bv[i]; }
+    if (how == 1) for (int i = 0; i < M * N; i++) ((float *)cb_.contents)[i] = 100;
+    id<MTL4ArgumentTable> t = table(); [t setResource:a.gpuResourceID atBufferIndex:0]; [t setResource:b.gpuResourceID atBufferIndex:1]; [t setResource:c.gpuResourceID atBufferIndex:2];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> x = [cb computeCommandEncoder];
+    [x setComputePipelineState:p]; [x setArgumentTable:t]; [x dispatchThreads:MTLSizeMake(how == 2 ? p.threadExecutionWidth : 1, 1, 1) threadsPerThreadgroup:MTLSizeMake(how == 2 ? p.threadExecutionWidth : 1, 1, 1)]; [x endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    int bad = 0;
+    for (int m = 0; m < M; m++) for (int n = 0; n < N; n++) {
+        float want = how == 1 ? 100 : 0, got = ((float *)cb_.contents)[m * N + n];
+        if (how == 2) {   // the slices start at row 2 of a and c and at column 1 of b and c: row m, column n of c is a[m] . b[n]
+            if (m >= 2 && n >= 1) for (int k = 0; k < K; k++) want += av[m * K + k] * bv[k * N + n];
+        } else for (int k = 0; k < K; k++) want += (how == 1 ? av[k * M + m] : av[m * K + k]) * bv[k * N + n];
+        bad += fabsf(got - want) > 1e-3f;
+    }
+    return bad;
+}
+static int matmulPlain(void) { return matmulCase(0); }
+static int matmulAdd(void) { return matmulCase(1); }
+static int matmulSlice(void) { return matmulCase(2); }
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -870,7 +916,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"tileplain", tilePlain}, {"rtable", renderTable},
         {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone},
         {"newcalls", newCalls}, {"clock", clockRate},
-        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"tensor", tensorCase}, {"tensorbox", tensorBoxed}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}};
+        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"matmul", matmulPlain}, {"matmuladd", matmulAdd}, {"matmulslice", matmulSlice}, {"tensor", tensorCase}, {"tensorbox", tensorBoxed}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

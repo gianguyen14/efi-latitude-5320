@@ -1,7 +1,7 @@
 # Graph Report - efi-latitude-5320  (2026-12-07)
 
 ## Corpus Check
-- 206 files · ~146,098 words
+- 206 files · ~148,156 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 178 file(s) not represented in the graph (top: (none) 44, .plist 37, .icns 30)
 - WARNING: 178 of 387 files seen (46%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.
@@ -12,7 +12,7 @@
 - Token cost: 0 input · 0 output
 
 ## Graph Freshness
-- Built from commit: `e69d40db`
+- Built from commit: `079ad14c`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -559,14 +559,14 @@ Nodes (5): AppleIntelTGLCompat, Iris Xe Tiger Lake graphics patch, Graphics boot
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `-wexnohwdecode` connect `Boot-args table` to `WhateverXe.kext`, `check`, `vtencode_verify.swift`?**
-  _High betweenness centrality (0.087) - this node is a cross-community bridge._
+- **Why does `k1()` connect `builtins_ref.h` to `uint`?**
+  _High betweenness centrality (0.102) - this node is a cross-community bridge._
 - **What connects `-device`, `-compiler`, `-status` to the rest of the system?**
   _259 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `WhateverXe.kext` be split into smaller, more focused modules?**
   _Cohesion score 0.14285714285714285 - nodes in this community are weakly interconnected._
-- **Why does `k1()` connect `builtins_ref.h` to `uint`?**
-  _High betweenness centrality (0.086) - this node is a cross-community bridge._
+- **Why does `k3()` connect `builtins_ref.h` to `uint`?**
+  _High betweenness centrality (0.102) - this node is a cross-community bridge._
 - **Should `WexTable` be split into smaller, more focused modules?**
   _Cohesion score 0.06456456456456457 - nodes in this community are weakly interconnected._
 

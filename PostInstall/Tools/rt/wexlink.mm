@@ -666,6 +666,179 @@ static NSData *written(V module, NSData *old) {
 // the function's bitcode with Apple's ray tracing and the missing builtins linked in, or nil when it needs neither
 // ---- tensors (MSL <metal_tensor>), which the compiler does not know: the argument becomes a buffer holding the address
 // of the data, then 16 byte strides, then 16 extents (metal4.mm writes it), and the two builtins read it.
+// matmul2d of MetalPerformancePrimitives: Apple's GPUs have it in their compiler, here it is a plain loop. A tensor
+// argument is a pointer to the C++ tensor object: {handle}, or, for a slice (kind 1), {int offsets[2]; handle}. Every
+// thread that calls it does the whole product, which is right for a multiply but not for the cooperative accumulate.
+static const char *const TENSOR_HELPERS =
+        "define internal i64 @__wex_t_extent(i8* %t, i32 %kind, i32 %d) alwaysinline {\n"
+        " %slot = call i64 addrspace(1)* @__wex_t_table(i8* %t, i32 %kind)\n"
+        " %k = add i32 %d, 17\n"
+        " %p = getelementptr i64, i64 addrspace(1)* %slot, i32 %k\n"
+        " %e = load i64, i64 addrspace(1)* %p, align 8\n"
+        " %off = call i32 @__wex_t_offset(i8* %t, i32 %kind, i32 %d)\n"
+        " %o = sext i32 %off to i64\n"
+        " %r = sub i64 %e, %o\n"
+        " ret i64 %r\n"
+        "}\n"
+        "define internal i64 addrspace(1)* @__wex_t_table(i8* %t, i32 %kind) alwaysinline {\n"
+        " %plain = icmp eq i32 %kind, 0\n"
+        " %at = select i1 %plain, i64 0, i64 8\n"
+        " %p = getelementptr i8, i8* %t, i64 %at\n"
+        " %pp = bitcast i8* %p to i64 addrspace(1)**\n"
+        " %v = load i64 addrspace(1)*, i64 addrspace(1)** %pp, align 8\n"
+        " ret i64 addrspace(1)* %v\n"
+        "}\n"
+        "define internal i32 @__wex_t_offset(i8* %t, i32 %kind, i32 %d) alwaysinline {\n"
+        "entry:\n"
+        " %plain = icmp eq i32 %kind, 0\n"
+        " br i1 %plain, label %none, label %some\n"
+        "some:\n"
+        " %ints = bitcast i8* %t to i32*\n"
+        " %p = getelementptr i32, i32* %ints, i32 %d\n"
+        " %v = load i32, i32* %p, align 4\n"
+        " ret i32 %v\n"
+        "none:\n"
+        " ret i32 0\n"
+        "}\n"
+        "define internal i8 addrspace(1)* @__wex_t_at(i8* %t, i32 %kind, i64 %x, i64 %y) alwaysinline {\n"
+        " %slot = call i64 addrspace(1)* @__wex_t_table(i8* %t, i32 %kind)\n"
+        " %base = load i64, i64 addrspace(1)* %slot, align 8\n"
+        " %s0p = getelementptr i64, i64 addrspace(1)* %slot, i32 1\n"
+        " %s1p = getelementptr i64, i64 addrspace(1)* %slot, i32 2\n"
+        " %s0 = load i64, i64 addrspace(1)* %s0p, align 8\n"
+        " %s1 = load i64, i64 addrspace(1)* %s1p, align 8\n"
+        " %o0 = call i32 @__wex_t_offset(i8* %t, i32 %kind, i32 0)\n"
+        " %o1 = call i32 @__wex_t_offset(i8* %t, i32 %kind, i32 1)\n"
+        " %w0 = sext i32 %o0 to i64\n"
+        " %w1 = sext i32 %o1 to i64\n"
+        " %i0 = add i64 %x, %w0\n"
+        " %i1 = add i64 %y, %w1\n"
+        " %b0 = mul i64 %i0, %s0\n"
+        " %b1 = mul i64 %i1, %s1\n"
+        " %a0 = add i64 %base, %b0\n"
+        " %a1 = add i64 %a0, %b1\n"
+        " %p = inttoptr i64 %a1 to i8 addrspace(1)*\n"
+        " ret i8 addrspace(1)* %p\n"
+        "}\n"
+        "define internal i64 @__wex_t_least(i32 %want, i64 %have) alwaysinline {\n"
+        " %w = sext i32 %want to i64\n"
+        " %any = icmp slt i32 %want, 0\n"
+        " %less = icmp slt i64 %w, %have\n"
+        " %pick = select i1 %less, i64 %w, i64 %have\n"
+        " %r = select i1 %any, i64 %have, i64 %pick\n"
+        " ret i64 %r\n"
+        "}\n";
+static const char *const MATMUL =
+        "define internal void @NAME(%\"struct.mpp::tensor_ops::matmul2d_descriptor\"* %d, i8* %a, i32 %ak, i8* %b, i32 %bk, i8* %c, i32 %ckEXTRA) alwaysinline {\n"
+        "entry:\n"
+        " %di = bitcast %\"struct.mpp::tensor_ops::matmul2d_descriptor\"* %d to i32*\n"
+        " %db = bitcast %\"struct.mpp::tensor_ops::matmul2d_descriptor\"* %d to i8*\n"
+        " %wm = load i32, i32* %di, align 4\n"
+        " %pn = getelementptr i32, i32* %di, i32 1\n"
+        " %wn = load i32, i32* %pn, align 4\n"
+        " %pk = getelementptr i32, i32* %di, i32 2\n"
+        " %wk = load i32, i32* %pk, align 4\n"
+        " %ptl = getelementptr i8, i8* %db, i32 12\n"
+        " %tlb = load i8, i8* %ptl\n"
+        " %ptr = getelementptr i8, i8* %db, i32 13\n"
+        " %trb = load i8, i8* %ptr\n"
+        " %pmode = getelementptr i32, i32* %di, i32 4\n"
+        " %mode = load i32, i32* %pmode, align 4\n"
+        " %tl = icmp ne i8 %tlb, 0\n"
+        " %tr = icmp ne i8 %trb, 0\n"
+        " %add = icmp eq i32 %mode, 1\n"
+        " %arows = select i1 %tl, i32 0, i32 1\n"
+        " %akdim = select i1 %tl, i32 1, i32 0\n"
+        " %bcols = select i1 %tr, i32 1, i32 0\n"
+        " %c0 = call i64 @__wex_t_extent(i8* %c, i32 %ck, i32 0)\n"
+        " %c1 = call i64 @__wex_t_extent(i8* %c, i32 %ck, i32 1)\n"
+        " %am = call i64 @__wex_t_extent(i8* %a, i32 %ak, i32 %arows)\n"
+        " %ake = call i64 @__wex_t_extent(i8* %a, i32 %ak, i32 %akdim)\n"
+        " %bn = call i64 @__wex_t_extent(i8* %b, i32 %bk, i32 %bcols)\n"
+        " %m0 = call i64 @__wex_t_least(i32 %wm, i64 %c1)\n"
+        " %n0 = call i64 @__wex_t_least(i32 %wn, i64 %c0)\n"
+        " %K = call i64 @__wex_t_least(i32 %wk, i64 %ake)\n"
+        " %ml = icmp slt i64 %m0, %am\n"
+        " %M = select i1 %ml, i64 %m0, i64 %am\n"
+        " %nl = icmp slt i64 %n0, %bn\n"
+        " %N = select i1 %nl, i64 %n0, i64 %bn\n"
+        " %mpos = icmp sgt i64 %M, 0\n"
+        " %npos = icmp sgt i64 %N, 0\n"
+        " %go = and i1 %mpos, %npos\n"
+        " br i1 %go, label %rows, label %done\n"
+        "rows:\n"
+        " %m = phi i64 [ 0, %entry ], [ %m1, %rowend ]\n"
+        " br label %cols\n"
+        "cols:\n"
+        " %n = phi i64 [ 0, %rows ], [ %n1, %cell ]\n"
+        " %cp8 = call i8 addrspace(1)* @__wex_t_at(i8* %c, i32 %ck, i64 %n, i64 %m)\n"
+        " %cp = bitcast i8 addrspace(1)* %cp8 to CT addrspace(1)*\n"
+        " br i1 %add, label %old, label %zero\n"
+        "old:\n"
+        " %cv = load CT, CT addrspace(1)* %cp\n"
+        " CWIDEN\n"
+        " br label %start\n"
+        "zero:\n"
+        " br label %start\n"
+        "start:\n"
+        " %s0 = phi float [ %cf, %old ], [ 0.0, %zero ]\n"
+        " %kpos = icmp sgt i64 %K, 0\n"
+        " br i1 %kpos, label %sum, label %cell\n"
+        "sum:\n"
+        " %k = phi i64 [ 0, %start ], [ %k1, %sum ]\n"
+        " %s = phi float [ %s0, %start ], [ %s2, %sum ]\n"
+        " %ax = select i1 %tl, i64 %m, i64 %k\n"
+        " %ay = select i1 %tl, i64 %k, i64 %m\n"
+        " %bx = select i1 %tr, i64 %k, i64 %n\n"
+        " %by = select i1 %tr, i64 %n, i64 %k\n"
+        " %ap8 = call i8 addrspace(1)* @__wex_t_at(i8* %a, i32 %ak, i64 %ax, i64 %ay)\n"
+        " %bp8 = call i8 addrspace(1)* @__wex_t_at(i8* %b, i32 %bk, i64 %bx, i64 %by)\n"
+        " %ap = bitcast i8 addrspace(1)* %ap8 to AT addrspace(1)*\n"
+        " %bp = bitcast i8 addrspace(1)* %bp8 to BT addrspace(1)*\n"
+        " %av = load AT, AT addrspace(1)* %ap\n"
+        " %bv = load BT, BT addrspace(1)* %bp\n"
+        " AWIDEN\n"
+        " BWIDEN\n"
+        " %prod = fmul float %af, %bf\n"
+        " %s2 = fadd float %s, %prod\n"
+        " %k1 = add i64 %k, 1\n"
+        " %kmore = icmp slt i64 %k1, %K\n"
+        " br i1 %kmore, label %sum, label %cell\n"
+        "cell:\n"
+        " %total = phi float [ %s0, %start ], [ %s2, %sum ]\n"
+        " CNARROW\n"
+        " store CT %out, CT addrspace(1)* %cp\n"
+        " %n1 = add i64 %n, 1\n"
+        " %nmore = icmp slt i64 %n1, %N\n"
+        " br i1 %nmore, label %cols, label %rowend\n"
+        "rowend:\n"
+        " %m1 = add i64 %m, 1\n"
+        " %mmore = icmp slt i64 %m1, %M\n"
+        " br i1 %mmore, label %rows, label %done\n"
+        "done:\n"
+        " ret void\n"
+        "}\n";
+static NSString *matmul(NSString *text, NSString *what, NSMutableArray *extra) {
+    NSArray *lines = findall(text, @"^declare void @__tensorops_impl_[^\\n]*\\n", M);
+    for (NSString *line in lines) {
+        NSArray *m = search(line, @"@(__tensorops_impl_matmul2d_op_run(_single_thread)?_dv_(f32|f16)_dv_(f32|f16)_dv_(f32|f16))\\(");
+        require(m, [NSString stringWithFormat:@"%@: tensor operation not emulated: %@", what, line]);
+        bool alone = [m[2] length];
+        require(alone || !search(text, @"matmul2d_descriptor\" \\{ [^}]*, i32 1 \\}"), [what stringByAppendingString:@": cooperative multiply-accumulate is not emulated"]);
+        NSString *(^type)(NSString *) = ^(NSString *f) { return [f isEqualToString:@"f16"] ? @"half" : @"float"; };
+        NSString *(^widen)(NSString *, NSString *, NSString *) = ^(NSString *f, NSString *to, NSString *from) {
+            return [f isEqualToString:@"f16"] ? [NSString stringWithFormat:@"%@ = fpext half %@ to float", to, from] : [NSString stringWithFormat:@"%@ = bitcast float %@ to float", to, from]; };
+        NSString *f = @(MATMUL);
+        NSDictionary *with = @{@"NAME": m[1], @"EXTRA": alone ? @"" : @", i32 %threads", @"AT": type(m[3]), @"BT": type(m[4]), @"CT": type(m[5]),
+                               @"AWIDEN": widen(m[3], @"%af", @"%av"), @"BWIDEN": widen(m[4], @"%bf", @"%bv"), @"CWIDEN": widen(m[5], @"%cf", @"%cv"),
+                               @"CNARROW": [m[5] isEqualToString:@"f16"] ? @"%out = fptrunc float %total to half" : @"%out = bitcast float %total to float"};
+        for (NSString *k in @[@"AWIDEN", @"BWIDEN", @"CWIDEN", @"CNARROW", @"EXTRA", @"NAME", @"AT", @"BT", @"CT"]) f = [f stringByReplacingOccurrencesOfString:k withString:with[k]];
+        [extra addObject:f];
+        text = [text stringByReplacingOccurrencesOfString:line withString:@""];
+    }
+    if (lines.count) [extra addObject:@(TENSOR_HELPERS)];
+    return text;
+}
 static NSString *emulateTensors(NSString *text, NSString *what) {
     NSMutableArray *extra = [NSMutableArray new];
     NSString *t = @"%struct._tensor_t addrspace(1)*";
@@ -687,6 +860,7 @@ static NSString *emulateTensors(NSString *text, NSString *what) {
         }
         text = [text stringByReplacingOccurrencesOfString:line withString:@""];
     }
+    text = matmul(text, what, extra);
     return withDefinitions(asBuffers(text, @"tensor"), extra);
 }
 

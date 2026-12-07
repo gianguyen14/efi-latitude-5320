@@ -717,6 +717,50 @@ static int accelNone(void) { return accelWith(YES, 0); }
 static int renderTable(void) { return renderTableWith(NO); }
 static int renderTableOther(void) { return renderTableWith(YES); }
 
+// the calls this driver had no method for, a view pool bound through an argument table, and the timestamp rate against the
+// time the command buffer reports for itself
+static int newCalls(void) {
+    int bad = 0;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td]; id<MTLBuffer> b = buf(64);
+    @try {
+        MTLTextureViewDescriptor *vd = [MTLTextureViewDescriptor new]; vd.pixelFormat = MTLPixelFormatRGBA8Unorm; vd.textureType = MTLTextureType2D; vd.levelRange = NSMakeRange(0, 1); vd.sliceRange = NSMakeRange(0, 1);
+        id<MTLTexture> v = [t newTextureViewWithDescriptor:vd]; CHECK(v && v.width == 64);
+        CHECK((int)t.sparseTextureTier == 0); CHECK((int)b.sparseBufferTier == 0);
+        CHECK([dev sparseTileSizeWithTextureType:MTLTextureType2D pixelFormat:MTLPixelFormatRGBA8Unorm sampleCount:1 sparsePageSize:MTLSparsePageSize16].width > 0);
+        CHECK([dev sizeOfCounterHeapEntry:MTL4CounterHeapTypeTimestamp] == 8); CHECK([dev queryTimestampFrequency] > 0);
+        MTLResourceViewPoolDescriptor *pd = [MTLResourceViewPoolDescriptor new]; pd.resourceViewCount = 4;
+        NSError *e = nil; id<MTLTextureViewPool> pool = [dev newTextureViewPoolWithDescriptor:pd error:&e]; CHECK(pool != nil);
+        MTLResourceID r = [pool setTextureView:t descriptor:vd atIndex:2]; CHECK(r._impl == pool.baseResourceID._impl + 2);
+        id<MTL4ArgumentTable> tab = table(); [tab setTexture:(MTLResourceID){pool.baseResourceID._impl + 2} atIndex:0];
+        id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> en = [cb computeCommandEncoder];
+        [en setComputePipelineState:pso(@"paint")]; [en setArgumentTable:tab]; [en dispatchThreads:MTLSizeMake(64, 64, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; [en endEncoding];
+        if (!finish(@[cb], nil)) return -2;
+        if (run) bad += pixels(t, ^int(int x, int y, const uint8_t *p) { return abs(p[0] - x * 4) <= 1 && abs(p[1] - y * 4) <= 1; });
+    } @catch (NSException *x) { printf("newcalls: %s\n", x.reason.UTF8String); return 1; }
+    return run || bad ? bad : -1;
+}
+static int clockRate(void) {
+    const int N = 1 << 22; id<MTLBuffer> c = buf(N * 4), res = buf(16); memset(res.contents, 0, 16);
+    MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = 2;
+    NSError *e = nil; id<MTL4CounterHeap> h = [dev newCounterHeapWithDescriptor:hd error:&e];
+    id<MTL4ArgumentTable> t = table(); [t setAddress:c.gpuAddress atIndex:0];
+    __block double took = 0; dispatch_semaphore_t told = dispatch_semaphore_create(0);
+    MTL4CommitOptions *o = [MTL4CommitOptions new]; [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { took = f.GPUEndTime - f.GPUStartTime; dispatch_semaphore_signal(told); }];
+    id<MTL4CommandBuffer> cb = begin(); id<MTL4ComputeCommandEncoder> en = [cb computeCommandEncoder];
+    [en setComputePipelineState:pso(@"each")]; [en setArgumentTable:t]; [en writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h atIndex:0];
+    for (int i = 0; i < 20; i++) [en dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [en writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:h atIndex:1]; [en endEncoding];
+    if (!finish(@[cb], o)) return -2;
+    if (!run) return -1;
+    dispatch_semaphore_wait(told, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    const uint64_t *v = (const uint64_t *)[h resolveCounterRange:NSMakeRange(0, 2)].bytes;
+    double mine = (double)(v[1] - v[0]) / [dev queryTimestampFrequency];
+    printf("clock: timestamps %.3f ms, command buffer %.3f ms\n", mine * 1e3, took * 1e3);
+    return mine > 0.5 * took && mine < 1.1 * took ? 0 : 1;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -733,7 +777,8 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"sparseask", sparseAsk}, {"tiledepth", tileDepth}, {"colormap", colourMap}, {"motion", motionTri}, {"motioninst", motionInst}, {"curve", curveCase},
         {"linked", linkedStatic}, {"binary", linkedBinary}, {"addbinary", linkedAdded}, {"samelib", linkedOwn},
         {"tileplain", tilePlain}, {"rtable", renderTable},
-        {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone}};
+        {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone},
+        {"newcalls", newCalls}, {"clock", clockRate}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

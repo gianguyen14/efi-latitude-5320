@@ -42,6 +42,7 @@ namespace {
 struct Range { uint64_t end; __weak id<MTLBuffer> buffer; };
 auto &buffers = *new std::map<uint64_t, Range>;      // never destroyed: exit would release weak references after the runtime is gone
 auto &byId = *new std::map<uint64_t, __weak id>;
+static const uint64_t GPU_HZ = 19200000;   // Tiger Lake timestamp clock (measured with sampleTimestamps:)
 uint64_t nextId = 0x7e40000000000001ull;
 NSLock *registryLock;
 }
@@ -632,6 +633,7 @@ static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass);   // 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)s { pipeline = s; }
 - (void)setArgumentTable:(id<MTL4ArgumentTable>)t { table = (WexM4Table *)t; }
 - (void)setThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { if (i < 16) memory[i] = l; }
+- (MTLStages)stages { return MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure; }
 - (void)setImageblockWidth:(NSUInteger)w height:(NSUInteger)h { unsupported("imageblock"); }
 // what a dispatch needs, as it is when the call is made
 - (Op)prepare:(void (^)(id<MTLComputeCommandEncoder>))call {
@@ -1164,7 +1166,7 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
                     WexM4Heap *h = st[j][0]; NSUInteger idx = [st[j][1] unsignedLongLongValue];
                     if (idx >= h->n) continue;
                     if (((NSArray *)st[j]).count > 2 && ticks && [st[j][2] unsignedLongLongValue] < real.length / sizeof *ticks && ticks[[st[j][2] unsignedLongLongValue]].timestamp != MTLCounterErrorValue) { h->vals[idx] = ticks[[st[j][2] unsignedLongLongValue]].timestamp; continue; }
-                    h->vals[idx] = (uint64_t)((t0 + (t1 - t0) * (k > 1 ? (double)j / (k - 1) : 0)) * 1e9);   // no GPU sample: between start and end
+                    h->vals[idx] = (uint64_t)((t0 + (t1 - t0) * (k > 1 ? (double)j / (k - 1) : 0)) * GPU_HZ);   // no GPU sample: between start and end
                 }
                 for (void (^b)(void) in rs) b();
                 if (held) dispatch_group_leave(g);
@@ -1371,6 +1373,41 @@ static void giveIds(const char *name) {
         return (MTLResourceID){mine.unsignedLongLongValue};
     });
 }
+// A texture view pool: ids in a row, as programs count from the first one. Like other made-up ids they work through
+// argument tables, not written into a program's own buffers.
+@interface WexM4ViewPool : NSObject <MTLTextureViewPool> { @public id<MTLDevice> dev; uint64_t base; NSUInteger n; NSMutableArray *views; NSString *name; } @end
+@implementation WexM4ViewPool
+- (MTLResourceID)baseResourceID { return (MTLResourceID){base}; }
+- (NSUInteger)resourceViewCount { return n; }
+- (id<MTLDevice>)device { return dev; }
+- (NSString *)label { return name; }
+- (MTLResourceID)put:(id<MTLTexture>)t at:(NSUInteger)i {
+    if (i >= n || !t) { unsupported("texture view outside the pool, or no view"); return (MTLResourceID){0}; }
+    views[i] = t; @synchronized (registryLock) { byId[base + i] = t; } return (MTLResourceID){base + i};
+}
+- (MTLResourceID)setTextureView:(id<MTLTexture>)t atIndex:(NSUInteger)i { return [self put:t at:i]; }
+- (MTLResourceID)setTextureView:(id<MTLTexture>)t descriptor:(MTLTextureViewDescriptor *)d atIndex:(NSUInteger)i { return [self put:[t newTextureViewWithDescriptor:d] at:i]; }
+- (MTLResourceID)setTextureViewFromBuffer:(id<MTLBuffer>)b descriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)o bytesPerRow:(NSUInteger)row atIndex:(NSUInteger)i {
+    return [self put:[b newTextureWithDescriptor:d offset:o bytesPerRow:row] at:i];
+}
+- (MTLResourceID)copyResourceViewsFromPool:(id<MTLResourceViewPool>)from sourceRange:(NSRange)r destinationIndex:(NSUInteger)at {
+    WexM4ViewPool *f = (WexM4ViewPool *)from;
+    for (NSUInteger k = 0; k < r.length && r.location + k < f->n; k++) if (f->views[r.location + k] != NSNull.null) [self put:f->views[r.location + k] at:at + k];
+    return (MTLResourceID){base + at};
+}
+@end
+// Questions and calls of the current API that this driver has no method for: Metal's own stand-ins throw. Added always.
+static void missingMethods(Class c) {
+    auto add = ^(Class k, const char *sel, id block, const char *types) { if (k) class_replaceMethod(k, sel_registerName(sel), imp_implementationWithBlock(block), types); };
+    add(c, "supportsPlacementSparse", ^BOOL(id self) { return NO; }, "c@:");
+    add(c, "sparseTileSizeWithTextureType:pixelFormat:sampleCount:sparsePageSize:", ^MTLSize(id<MTLDevice> self, MTLTextureType t, MTLPixelFormat f, NSUInteger n, NSInteger page) {
+        return [self sparseTileSizeWithTextureType:t pixelFormat:f sampleCount:n]; }, "{?=QQQ}@:QQQq");
+    add(objc_getClass("MTLIGAccelBuffer"), "sparseBufferTier", ^NSInteger(id self) { return 0; }, "q@:");
+    Class texture = objc_getClass("MTLIGAccelTexture");
+    add(texture, "sparseTextureTier", ^NSInteger(id self) { return 0; }, "q@:");
+    add(texture, "newTextureViewWithDescriptor:", ^id __attribute__((ns_returns_retained))(id<MTLTexture> self, MTLTextureViewDescriptor *d) {
+        return [self newTextureViewWithPixelFormat:d.pixelFormat textureType:d.textureType levels:d.levelRange slices:d.sliceRange swizzle:d.swizzle]; }, "@@:@");
+}
 static BOOL metal4Wanted(void) {
     const char *env = getenv("WEXRT_METAL4");
     if (env) return strcmp(env, "0") != 0;
@@ -1386,8 +1423,7 @@ static BOOL metal4Wanted(void) {
 }
 extern "C" void wexMetal4Install(Class c);
 extern "C" void wexMetal4Install(Class c) {
-    // Metal throws "unrecognized selector" for this one on this driver; the answer is no, with or without Metal 4
-    class_replaceMethod(c, NSSelectorFromString(@"supportsPlacementSparse"), imp_implementationWithBlock(^BOOL(id self) { return NO; }), "c@:");
+    missingMethods(c);
     if (!metal4Wanted()) return;
     registryLock = [NSLock new];
     trackBuffers(c, NO);
@@ -1413,6 +1449,19 @@ extern "C" void wexMetal4Install(Class c) {
         SEL a2 = @selector(newAccelerationStructureWithDescriptor:);
         if (class_getInstanceMethod(c, a2)) { __block IMP o2 = swap(c, a2, ^id(id self, id d) { id r = ((id (*)(id, SEL, id))o2)(self, a2, d); note(r); return r; }); }
     }
+    class_replaceMethod(c, @selector(queryTimestampFrequency), imp_implementationWithBlock(^uint64_t(id self) { return GPU_HZ; }), "Q@:");
+    class_replaceMethod(c, @selector(sizeOfCounterHeapEntry:), imp_implementationWithBlock(^NSUInteger(id self, MTL4CounterHeapType t) { return sizeof(MTL4TimestampHeapEntry); }), "Q@:q");
+    class_replaceMethod(c, @selector(newTextureViewPoolWithDescriptor:error:), imp_implementationWithBlock(^id __attribute__((ns_returns_retained))(id<MTLDevice> self, MTLResourceViewPoolDescriptor *d, NSError **e) {
+        WexM4ViewPool *p = [WexM4ViewPool new]; p->dev = self; p->n = d.resourceViewCount; p->name = d.label; p->views = [NSMutableArray new];
+        for (NSUInteger i = 0; i < p->n; i++) [p->views addObject:NSNull.null];
+        @synchronized (registryLock) { p->base = nextId; nextId += (p->n + 0x100) & ~0xffull; }
+        return p; }), "@@:@^@");
+    // a handle from the device is a handle by name, as the ray tracing shim's tables keep them
+    id (^handle)(id, id<MTLFunction>) = ^id(id self, id<MTLFunction> f) {
+        id h = [NSClassFromString(@"WexHandle") new]; if (!h || !f) return nil;
+        [h setValue:f.name forKey:@"name"]; [h setValue:@(f.functionType) forKey:@"functionType"]; [h setValue:self forKey:@"device"]; return h; };
+    class_replaceMethod(c, NSSelectorFromString(@"functionHandleWithFunction:"), imp_implementationWithBlock(handle), "@@:@");
+    class_replaceMethod(c, NSSelectorFromString(@"functionHandleWithBinaryFunction:"), imp_implementationWithBlock(^id(id self, WexM4Binary *b) { return handle(self, b->fn); }), "@@:@");
     swap(c, @selector(newCounterHeapWithDescriptor:error:), ^id(id self, MTL4CounterHeapDescriptor *d, NSError **e) { LOG("newCounterHeap"); return owned([[WexM4Heap alloc] initWith:d]); });
     swap(c, @selector(newArchiveWithURL:error:), ^id(id self, NSURL *u, NSError **e) {
         NSData *head = [NSData dataWithContentsOfURL:u options:NSDataReadingMappedIfSafe error:e];

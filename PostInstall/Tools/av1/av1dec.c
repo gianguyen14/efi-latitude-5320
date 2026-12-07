@@ -5,11 +5,13 @@
 // submission after XeVP9 (MIT), see avdsend.c. 8 bit 4:2:0, no superres, no intra block copy, no film grain, no
 // segmentation on inter frames. Only for AppleIntelTGLGraphicsVADriver 16.0.32, checked before use.
 #include <dlfcn.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "av1dec.h"
 #include "av1hdr.h"
 #include "avp_cmds.h"
 
@@ -36,7 +38,13 @@ static int used, relocs, filled;
 static void *device;
 static uint8_t *drv;
 
-static void die(const char *why) { fprintf(stderr, "%s\n", why); _exit(1); }
+// a tool exits; inside another program (the library entry points below) the error returns to the caller
+static jmp_buf *trap;
+static const char *trapped;
+static void die(const char *why) {
+    if (trap) { trapped = why; longjmp(*trap, 1); }
+    fprintf(stderr, "%s\n", why); _exit(1);
+}
 
 static void put(uint32_t *c, int bit, int width, uint64_t value) {
     for (int i = 0; i < width; i++, bit++)
@@ -495,22 +503,14 @@ static void check(const Av1 *p) {
     if (p->tiles != f->tile_cols * f->tile_rows || f->width > 4096 || f->height > 4096) die("unsupported: tiles or size");
 }
 
-int main(int argc, char **argv) {
-    if (argc < 3) die("usage: av1dec file.ivf cdf.bin [out.yuv [frames]]");
-    setvbuf(stdout, 0, _IONBF, 0);
-    size_t size, cdf_size;
-    uint8_t *ivf = slurp(argv[1], &size), *cdf = slurp(argv[2], &cdf_size);
-    if (size < 44 || memcmp(ivf, "DKIF", 4) || cdf_size != 4 * CDF_BYTES) die("not an IVF file and its CDF tables");
-    int send = argc >= 4, limit = argc >= 5 ? atoi(argv[4]) : 1 << 30, dump = getenv("AV1_DUMP") != 0;
-    FILE *out = send ? fopen(argv[3], "wb") : 0;
-    if (send && !out) die("cannot write output");
-    static Av1 p;                                     // the first frame gives the size the context is made for
-    uint32_t len = ivf[32] | ivf[33] << 8 | ivf[34] << 16 | (uint32_t)ivf[35] << 24;
-    if (len > size - 44) die("short packet");
-    size_t pos = 0;
-    if (av1_next(&p, ivf + 44, len, &pos) != AV1_FRAME) die("first packet holds no frame");
-    const Av1Frame *first = &p.frame;
+// the engine: one context of the driver and the buffers every stream shares
+static uint8_t *o;
+static void *queue;
+static Mem *defaults[4], *bits, *fence_mem;
+static uint32_t marker = MAGIC;
+static int frames, quiet, dead, dump;
 
+static void engine_open(int width, int height, const uint8_t *cdf) {
     void *h = dlopen(DRIVER, RTLD_NOW);
     if (!h) die(dlerror());
     int (*create)(void ***, const void *, void *) = (int (*)(void ***, const void *, void *))dlsym(h, "AVD_CreateAVDAccelerator");
@@ -530,7 +530,7 @@ int main(int argc, char **argv) {
     if (((int (*)(uint8_t **, void *))table[1])(&renderer, &rp) || !renderer) die("no renderer");
     static Request q = {.class_ = 1, .type = 0x800, .engine = 0x3e9, .one = 1, .raw = 0x72617762, .count = 1,
                         .fourcc = 0x4e563132, .five = 5};
-    q.width = first->width; q.height = first->height;
+    q.width = width; q.height = height;
     Request *requests[1] = {&q};
     void *contexts[1] = {0};
     Container c = {1, 0, requests, contexts}, *cp = &c;
@@ -539,24 +539,169 @@ int main(int argc, char **argv) {
     for (int i = 2; i < 15; i++) methods[i] = (void *)nothing;
     methods[2 + 6] = (void *)size_of;
     methods[2 + 12] = (void *)fill;
-    uint8_t *o = calloc(1, 0x1000);
+    o = calloc(1, 0x1000);
     ((void (*)(void *))(drv + AT_CTOR))(o);
     *(void ***)o = &methods[2];
     if ((int)((long (*)(void *, void *, void *))(drv + AT_INIT))(o, renderer, &q)) die("no context of our own");
-    void *queue = *(void **)(o + 0x10);
+    queue = *(void **)(o + 0x10);
     device = *(void **)(renderer + 0x38);
     if (!queue || !device) die("no queue");
 
-    Mem *defaults[4], *bits = 0;
     for (int i = 0; i < 4; i++) {
         defaults[i] = mem(2 * CDF_BYTES);
         memcpy(defaults[i]->cpu, cdf + i * CDF_BYTES, CDF_BYTES);
     }
     scratch_all();
-    Mem *fence_mem = mem(4096);
-    volatile uint32_t *word = (volatile uint32_t *)fence_mem->cpu;
-    uint32_t marker = MAGIC;
-    int frames = 0, shown = 0;
+    fence_mem = mem(4096);
+}
+
+// decodes the frame the parser just returned (AV1_FRAME) and fills the reference slots; returns its surface
+static Surface *decode(Av1 *p, const uint8_t *packet, uint32_t len, int send) {
+    const Av1Frame *f = &p->frame;
+    check(p);
+    Picture pic = {{0}};
+    pic.ref[0] = fresh(f);
+    for (int r = 1; !f->intra && r < 8; r++)
+        if (!(pic.ref[r] = slot[f->ref_index[r - 1]]) || pic.ref[r]->order_hint != f->order_hints[r])
+            die("reference missing, or not the one the parser means");
+    // CDF tables to start from: defaults for the quantiser, or what the primary reference frame left
+    if (f->primary_ref == 7) pic.cdf_in = defaults[f->base_q <= 20 ? 0 : f->base_q <= 60 ? 1 : f->base_q <= 120 ? 2 : 3];
+    else if (slot[f->ref_index[f->primary_ref]]) pic.cdf_in = slot[f->ref_index[f->primary_ref]]->cdf;
+    else die("primary reference never decoded");
+    if (!bits || bits->size < len) bits = mem((size_t)len * 2 + 65536);
+    memcpy(bits->cpu, packet, len);
+    pic.bits = bits;
+    // a frame that does not adapt its tables backwards leaves the ones it started from
+    if (f->disable_frame_end_update_cdf) memcpy(pic.ref[0]->cdf->cpu, pic.cdf_in->cpu, CDF_BYTES);
+
+    // every tile of a frame takes the same addresses: count them, then fill submissions up to the limit
+    used = relocs = 0;
+    frame_state(p, &pic);
+    tile_batch(p, 0, 0, 0, 0);
+    int per_tile = relocs, step = (BIND_MAX - 1) / per_tile;
+    if (!quiet) printf("frame %d: type %d %dx%d q %d, %dx%d tiles, order %d, primary %d, mfmv %#x, %d addresses a tile%s\n",
+           frames, f->type, f->width, f->height, f->base_q, f->tile_cols, f->tile_rows, f->order_hint, f->primary_ref,
+           motion_field_mask(&p->seq, f, &pic), per_tile, f->show ? "" : ", not shown");
+    if (send && !quiet) fsync(1);                                              // on disk before the GPU is touched
+    for (int start = 0, part = 0; start < p->tiles; start += step, part++) {
+        int end = start + step < p->tiles ? start + step : p->tiles;
+        used = relocs = filled = 0;
+        for (int n = start; n < end; n++) {
+            frame_state(p, &pic);
+            tile_batch(p, n, part, start, n == end - 1);
+        }
+        finish_batch(fence_mem, ++marker);
+        if (!send) {
+            if (!quiet) printf("submission %d: tiles %d..%d, %d dwords, %d addresses (kernel holds %d)\n", part, start, end - 1,
+                   used, relocs, KERNEL_BINDS);
+            for (int i = 0; dump && i < used; i++) printf("%08x%c", batch[i], i % 8 == 7 || i == used - 1 ? '\n' : ' ');
+            continue;
+        }
+        volatile uint32_t *word = (volatile uint32_t *)fence_mem->cpu;
+        uint32_t *fence = 0;
+        int r = (int)((long (*)(void *, void *, uint32_t **))(drv + AT_EXEC))(o, 0, &fence);
+        if (r || !fence || !filled) { fprintf(stderr, "submit: %d, filled %d\n", r, filled); dead = 1; die("submission refused"); }
+        r = ((int (*)(void *, uint32_t, uint32_t, uint32_t))(drv + AT_WAIT))(queue, fence[1], 0, 1000000);
+        for (int i = 0; i < 2000 && *word != marker; i++) usleep(1000);
+        if (*word != marker) {
+            fprintf(stderr, "frame %d submission %d NOT finished (wait %#x)\n", frames, part, r);
+            dead = 1;      // never submit again from this process
+            die("the video engine did not finish");
+        }
+    }
+    frames++;
+    for (int k = 0; k < AV1_REFS; k++) if (f->refresh >> k & 1) slot[k] = pic.ref[0];
+    return pic.ref[0];
+}
+
+// ---- one stream at a time, inside another program --------------------------------------------------------------
+static Av1 stream;
+static int open_, live, dry;
+
+const char *av1dec_start(const uint8_t *cdf, const uint8_t *config, size_t size, int width, int height) {
+    if (dead) return "the video engine failed earlier in this process";
+    if (live) return "another stream is being decoded";      // ponytail: one set of surfaces; per stream state when needed
+    if (width < 16 || height < 16 || width > 4096 || height > 4096) return "size";
+    memset(&stream, 0, sizeof stream);
+    memset(slot, 0, sizeof slot);
+    size_t pos = 0;
+    if (size && av1_next(&stream, config, size, &pos) != AV1_OK) return "bad configuration record";
+    if (stream.have_seq && (stream.seq.film_grain || stream.seq.bit_depth != 8 || stream.seq.mono ||
+                            !stream.seq.sub_x || !stream.seq.sub_y))
+        return "only 8 bit 4:2:0 without film grain";
+    jmp_buf env;
+    if (setjmp(env)) { trap = 0; dead = 1; return trapped; }
+    trap = &env;
+    quiet = !getenv("AV1_LOG");
+    dry = getenv("AV1_DRY") != 0;
+    if (!open_) { engine_open(width, height, cdf); open_ = 1; }
+    trap = 0;
+    live = 1;
+    return 0;
+}
+
+const char *av1dec_decode(const uint8_t *packet, size_t len, Av1Picture *out) {
+    memset(out, 0, sizeof *out);
+    if (!live || dead) return "no decoder";
+    jmp_buf env;
+    if (setjmp(env)) { trap = 0; live = 0; return trapped; }   // parser and slots are stale now: the stream is over
+    trap = &env;
+    const Surface *shown = 0, *last = 0;
+    for (size_t pos = 0;;) {
+        int got = av1_next(&stream, packet, len, &pos);
+        if (got == AV1_OK) break;
+        if (got < 0) die("cannot parse, or film grain");
+        const Av1Frame *f = &stream.frame;
+        if (got == AV1_SHOWN) {
+            Surface *x = slot[f->show_index];
+            if (!x) die("shows a frame never decoded");
+            for (int k = 0; f->type == AV1_KEY && k < AV1_REFS; k++) slot[k] = x;
+            shown = x;
+        } else {
+            last = decode(&stream, packet, (uint32_t)len, !dry);
+            if (f->show) shown = last;
+        }
+        av1_done(&stream);
+    }
+    trap = 0;
+    const Surface *x = shown ? shown : last;     // a sample with only a hidden frame still gets a picture (as ArcXe)
+    if (x) *out = (Av1Picture){x->out->cpu, x->pitch, x->uv_rows, x->width, x->height};
+    return 0;
+}
+
+void av1dec_stop(void) { live = 0; }
+
+void av1dec_nv12(const Av1Picture *p, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride) {
+    for (int plane = 0; plane < 2; plane++) {
+        int w = plane ? (p->width + 1) / 2 * 2 : p->width, h = plane ? (p->height + 1) / 2 : p->height;
+        for (int row = 0; row < h; row++) {
+            uint8_t *to = plane ? uv + row * uv_stride : y + row * y_stride;
+            for (int i = 0; i < w; i += 16)      // 16 bytes in a row lie together in a Y tile
+                memcpy(to + i, p->base + ytile(i, (plane ? p->uv_rows : 0) + row, p->pitch), w - i < 16 ? w - i : 16);
+        }
+    }
+}
+
+#ifndef AV1DEC_LIB
+int main(int argc, char **argv) {
+    if (argc < 3) die("usage: av1dec file.ivf cdf.bin [out.yuv [frames]]");
+    setvbuf(stdout, 0, _IONBF, 0);
+    size_t size, cdf_size;
+    uint8_t *ivf = slurp(argv[1], &size), *cdf = slurp(argv[2], &cdf_size);
+    if (size < 44 || memcmp(ivf, "DKIF", 4) || cdf_size != 4 * CDF_BYTES) die("not an IVF file and its CDF tables");
+    int send = argc >= 4, limit = argc >= 5 ? atoi(argv[4]) : 1 << 30;
+    dump = getenv("AV1_DUMP") != 0;
+    FILE *out = send ? fopen(argv[3], "wb") : 0;
+    if (send && !out) die("cannot write output");
+    static Av1 p;                                     // the first frame gives the size the context is made for
+    uint32_t len = ivf[32] | ivf[33] << 8 | ivf[34] << 16 | (uint32_t)ivf[35] << 24;
+    if (len > size - 44) die("short packet");
+    size_t pos = 0;
+    if (av1_next(&p, ivf + 44, len, &pos) != AV1_FRAME) die("first packet holds no frame");
+    const Av1Frame *first = &p.frame;
+
+    engine_open(first->width, first->height, cdf);
+    int shown = 0;
     memset(&p, 0, sizeof p);
     for (size_t at = 32; at + 12 <= size && shown < limit; at += 12 + len) {
         len = ivf[at] | ivf[at + 1] << 8 | ivf[at + 2] << 16 | (uint32_t)ivf[at + 3] << 24;
@@ -576,55 +721,8 @@ int main(int argc, char **argv) {
                 av1_done(&p);
                 continue;
             }
-            check(&p);
-            Picture pic = {{0}};
-            pic.ref[0] = fresh(f);
-            for (int r = 1; !f->intra && r < 8; r++)
-                if (!(pic.ref[r] = slot[f->ref_index[r - 1]]) || pic.ref[r]->order_hint != f->order_hints[r])
-                    die("reference missing, or not the one the parser means");
-            // CDF tables to start from: defaults for the quantiser, or what the primary reference frame left
-            if (f->primary_ref == 7) pic.cdf_in = defaults[f->base_q <= 20 ? 0 : f->base_q <= 60 ? 1 : f->base_q <= 120 ? 2 : 3];
-            else if (slot[f->ref_index[f->primary_ref]]) pic.cdf_in = slot[f->ref_index[f->primary_ref]]->cdf;
-            else die("primary reference never decoded");
-            if (!bits || bits->size < len) bits = mem((size_t)len * 2 + 65536);
-            memcpy(bits->cpu, packet, len);
-            pic.bits = bits;
-            // a frame that does not adapt its tables backwards leaves the ones it started from
-            if (f->disable_frame_end_update_cdf) memcpy(pic.ref[0]->cdf->cpu, pic.cdf_in->cpu, CDF_BYTES);
-
-            // every tile of a frame takes the same addresses: count them, then fill submissions up to the limit
-            used = relocs = 0;
-            frame_state(&p, &pic);
-            tile_batch(&p, 0, 0, 0, 0);
-            int per_tile = relocs, step = (BIND_MAX - 1) / per_tile;
-            printf("frame %d: type %d %dx%d q %d, %dx%d tiles, order %d, primary %d, mfmv %#x, %d addresses a tile%s\n",
-                   frames, f->type, f->width, f->height, f->base_q, f->tile_cols, f->tile_rows, f->order_hint, f->primary_ref,
-                   motion_field_mask(&p.seq, f, &pic), per_tile, f->show ? "" : ", not shown");
-            if (send) fsync(1);                                              // on disk before the GPU is touched
-            for (int start = 0, part = 0; start < p.tiles; start += step, part++) {
-                int end = start + step < p.tiles ? start + step : p.tiles;
-                used = relocs = filled = 0;
-                for (int n = start; n < end; n++) {
-                    frame_state(&p, &pic);
-                    tile_batch(&p, n, part, start, n == end - 1);
-                }
-                finish_batch(fence_mem, ++marker);
-                if (!send) {
-                    printf("submission %d: tiles %d..%d, %d dwords, %d addresses (kernel holds %d)\n", part, start, end - 1,
-                           used, relocs, KERNEL_BINDS);
-                    for (int i = 0; dump && i < used; i++) printf("%08x%c", batch[i], i % 8 == 7 || i == used - 1 ? '\n' : ' ');
-                    continue;
-                }
-                uint32_t *fence = 0;
-                int r = (int)((long (*)(void *, void *, uint32_t **))(drv + AT_EXEC))(o, 0, &fence);
-                if (r || !fence || !filled) { printf("submit: %d, filled %d\n", r, filled); _exit(1); }
-                r = ((int (*)(void *, uint32_t, uint32_t, uint32_t))(drv + AT_WAIT))(queue, fence[1], 0, 1000000);
-                for (int i = 0; i < 2000 && *word != marker; i++) usleep(1000);
-                if (*word != marker) { printf("frame %d submission %d NOT finished (wait %#x)\n", frames, part, r); _exit(2); }
-            }
-            frames++;
-            if (f->show) { if (out) write_i420(pic.ref[0], out); shown++; }
-            for (int k = 0; k < AV1_REFS; k++) if (f->refresh >> k & 1) slot[k] = pic.ref[0];
+            Surface *x = decode(&p, packet, len, send);
+            if (f->show) { if (out) write_i420(x, out); shown++; }
             av1_done(&p);
         }
     }
@@ -632,3 +730,4 @@ int main(int argc, char **argv) {
     printf("%d frames decoded, %d output%s\n", frames, shown, send ? "" : ", nothing submitted");
     _exit(0);
 }
+#endif

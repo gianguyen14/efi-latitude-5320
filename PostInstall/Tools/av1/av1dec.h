@@ -1,0 +1,13 @@
+// The decoder of av1dec.c for use inside a program (build with -DAV1DEC_LIB). One stream at a time, not thread safe.
+// The functions return 0, or why they failed. After a failure of av1dec_decode the stream is over.
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { const uint8_t *base; int pitch, uv_rows, width, height; } Av1Picture;   // Y tiled NV12, base 0: none
+
+// cdf: the four default table sets cdfgen writes; config: the OBUs of the av1C record (may be empty)
+const char *av1dec_start(const uint8_t *cdf, const uint8_t *config, size_t size, int width, int height);
+// one sample (temporal unit); the picture is valid until the next call. AV1_DRY=1 in the environment submits nothing.
+const char *av1dec_decode(const uint8_t *packet, size_t size, Av1Picture *out);
+void av1dec_stop(void);
+void av1dec_nv12(const Av1Picture *p, uint8_t *y, size_t y_stride, uint8_t *uv, size_t uv_stride);

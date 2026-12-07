@@ -1,14 +1,17 @@
 // Metal 4 on the Tiger Lake driver, which has none: newMTL4CommandQueue returns nil, supportsFamily(Metal4) is NO.
 // This keeps the Metal 4 objects in the process and runs them on Metal 3 underneath: a Metal 4 command buffer records what
 // the application asks for, commit replays it into an ordinary command buffer of an ordinary queue.
-// Stage A (this file): queue, allocator, command buffer, compute encoder (dispatch, copies, fills, fences), argument
-// table, compiler (libraries, compute pipelines), residency sets, events, drawables, commit feedback.
-// Added later: indirect threads (the work so far is finished, the sizes are read and the dispatch is exact; one extra command buffer),
-// counter heaps (real GPU timestamps through counter sample buffers; between the command buffer's start and end where the device
-// cannot sample), acceleration structure build,
-// refit, copy and compact (Metal 3 descriptors; instances are rewritten from ids to indices at replay), tile pipelines (passed to
-// Metal 3, which this device refuses: no tile shaders; so imageblock tile kernels in source libraries are rewritten as compute kernels over the attachments, see tileToCompute), empty MTL4Archive, texture/sampler ids the driver only hands out after
-// an argument encoder has written the object (done once on first use, so ids a CPU writes into a buffer reach the shader).
+// Here: queue, allocator, command buffer, compute and render encoders (also indirect and mesh draws), argument tables,
+// compiler (libraries, compute / render / mesh pipelines, static, binary and added functions, visible and intersection
+// function tables), residency sets, events, drawables, commit feedback, indirect threads (the sizes are read back, one extra
+// command buffer), counter heaps (GPU timestamps, 19.2 MHz), acceleration structure build / refit / copy / compact
+// (triangles, boxes, curves, motion, instances written by the GPU), tile pipelines without tile memory, colour attachment
+// maps, texture view pools, empty MTL4Archive.
+// Tile kernels: this device has no tile shaders, so imageblock tile kernels in source libraries are rewritten as compute
+// kernels over the attachments (see tileToCompute).
+// Not possible or not done on this driver and compiler: sparse resources (answered NO), tensors and machine learning, depth
+// bounds test (ignored), explicit tile layouts and multisampled imageblocks; the compiler crashes building moving curves
+// (also without Metal 4); [[time]] reaches box intersection functions only.
 // What stands in for what:
 //   argument table      buffer addresses are looked up among the buffers this process created (device and heap
 //                       allocations are tracked), then bound with setBuffer; texture and sampler ids are made up here because
@@ -17,8 +20,6 @@
 //   residency set       a list; its allocations are made resident with useResource/useHeap in every encoder
 //   barriers            nothing: dispatches run in order in a serial encoder, which is stricter than Metal 4
 //   signalDrawable      an empty command buffer is waited for, so the later [drawable present] comes after the work
-// Not here yet: render encoders and pipelines, acceleration structure builds, indirect threads, counters, machine learning,
-// binary functions, archives, sparse mappings, texture view pools, bindless ids written by the CPU.
 // Built into the driver copy by bundle.sh; with -DWEXMETAL4TEST it hooks a single test process (../metal4/run.sh).
 // Turned on by WEXRT_METAL4 in the environment (0 = off) or by the file WexRT.metal4 next to the copy's directory.
 #import <Metal/Metal.h>
@@ -232,9 +233,24 @@ static void stampOp(WexM4Run *r, id heap, NSUInteger i) {
     NSUInteger k = 0; [r->stamps addObject:[r sample:&k] ? @[heap, @(i), @(k)] : @[heap, @(i)]];
 }
 static void resolveOp(WexM4Run *r, WexM4Heap *h, NSRange range, id<MTLBuffer> b, NSUInteger off) {
+    if (b && b.storageMode == MTLStorageModePrivate && NSMaxRange(range) <= h->n && off + range.length * 8 <= b.length) {
+        // The CPU cannot write there. The GPU does it, in order: what the heap holds now, then over it the samples taken in
+        // this command buffer, which only the GPU has yet.
+        id<MTLDevice> dev = b.device; NSUInteger n = range.length * 8;
+        id<MTLBuffer> now = [dev newBufferWithBytes:h->vals + range.location length:MAX(n, 8) options:MTLResourceStorageModeShared];
+        if (n) [[r blit] copyFromBuffer:now sourceOffset:0 toBuffer:b destinationOffset:off size:n];
+        for (NSArray *s in r->stamps) {
+            NSUInteger i = [s[1] unsignedIntegerValue];
+            if (s[0] != h || !NSLocationInRange(i, range) || s.count < 3) continue;
+            id<MTLBuffer> one = [dev newBufferWithLength:sizeof(MTLCounterResultTimestamp) options:MTLResourceStorageModeShared];
+            [[r blit] resolveCounters:r->sb inRange:NSMakeRange([s[2] unsignedIntegerValue], 1) destinationBuffer:one destinationOffset:0];
+            [[r blit] copyFromBuffer:one sourceOffset:0 toBuffer:b destinationOffset:off + (i - range.location) * 8 size:8];
+        }
+        return;
+    }
     if (!r->resolves) r->resolves = [NSMutableArray new];
     [r->resolves addObject:[^{
-        if (!b || NSMaxRange(range) > h->n || b.storageMode == MTLStorageModePrivate || off + range.length * 8 > b.length) { unsupported("counter heap resolve into this buffer"); return; }
+        if (!b || NSMaxRange(range) > h->n || off + range.length * 8 > b.length) { unsupported("counter heap resolve into this buffer"); return; }
         memcpy((char *)b.contents + off, h->vals + range.location, range.length * 8);
 #if TARGET_OS_OSX
         if (b.storageMode == MTLStorageModeManaged) [b didModifyRange:NSMakeRange(off, range.length * 8)];
@@ -313,10 +329,10 @@ static void commonGeometry(MTLAccelerationStructureGeometryDescriptor *g, MTL4Ac
     g.primitiveDataBuffer = pb; g.primitiveDataBufferOffset = off; g.primitiveDataStride = s.primitiveDataStride; g.primitiveDataElementSize = s.primitiveDataElementSize;
 }
 // the Metal 4 motion descriptors point at a table of ranges, one per keyframe
-static NSArray<MTLMotionKeyframeData *> *keyframes(MTL4BufferRange table, NSUInteger n) {
+static NSArray<MTLMotionKeyframeData *> *keyframes(MTL4BufferRange table, NSUInteger n, BOOL fill) {   // a size query needs only the count
     NSUInteger off = 0; id<MTLBuffer> t = rbuf(table, &off);
     const MTL4BufferRange *r = t && t.storageMode != MTLStorageModePrivate ? (const MTL4BufferRange *)((const char *)t.contents + off) : NULL;
-    if (!r) unsupported("motion keyframe table the CPU cannot read");
+    if (!r && fill) unsupported("motion keyframe table the CPU cannot read");
     NSMutableArray *list = [NSMutableArray new];
     for (NSUInteger i = 0; i < n; i++) {
         MTLMotionKeyframeData *k = [MTLMotionKeyframeData data];
@@ -335,7 +351,8 @@ static NSArray<MTLMotionKeyframeData *> *keyframes(MTL4BufferRange table, NSUInt
 // are copied out. The descriptor is rewritten to point at the copies; an indirect count becomes the number it holds.
 static MTL4AccelerationStructureDescriptor *fetched(WexM4Run *r, id<MTLDevice> dev, MTL4AccelerationStructureDescriptor *d, NSMutableArray *keep) {
     BOOL indirect = [d isKindOfClass:[MTL4IndirectInstanceAccelerationStructureDescriptor class]];
-    if (!indirect && ![d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) return d;
+    BOOL moving = [d isKindOfClass:[MTL4PrimitiveAccelerationStructureDescriptor class]] && [(MTL4PrimitiveAccelerationStructureDescriptor *)d motionKeyframeCount] > 1;
+    if (!moving && !indirect && ![d isKindOfClass:[MTL4InstanceAccelerationStructureDescriptor class]]) return d;
     [r sync];
     MTL4BufferRange (^readable)(MTL4BufferRange, NSUInteger) = ^MTL4BufferRange(MTL4BufferRange x, NSUInteger n) {
         NSUInteger off = 0; id<MTLBuffer> b = rbuf(x, &off);
@@ -345,6 +362,19 @@ static MTL4AccelerationStructureDescriptor *fetched(WexM4Run *r, id<MTLDevice> d
         if (n) { [[r blit] copyFromBuffer:b sourceOffset:off toBuffer:copy destinationOffset:0 size:n]; [r sync]; }   // a copy of nothing faults
         return MTL4BufferRangeMake(copy.gpuAddress, copy.length);
     };
+    if (moving) {   // the tables of keyframe ranges
+        MTL4PrimitiveAccelerationStructureDescriptor *p = [(MTL4PrimitiveAccelerationStructureDescriptor *)d copy];
+        NSUInteger table = p.motionKeyframeCount * sizeof(MTL4BufferRange); NSMutableArray *list = [NSMutableArray new];
+        for (MTL4AccelerationStructureGeometryDescriptor *g in p.geometryDescriptors) {
+            id c = [g copy];
+            if ([c isKindOfClass:[MTL4AccelerationStructureMotionTriangleGeometryDescriptor class]]) { MTL4AccelerationStructureMotionTriangleGeometryDescriptor *x = c; x.vertexBuffers = readable(x.vertexBuffers, table); }
+            if ([c isKindOfClass:[MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor class]]) { MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *x = c; x.boundingBoxBuffers = readable(x.boundingBoxBuffers, table); }
+            if ([c isKindOfClass:[MTL4AccelerationStructureMotionCurveGeometryDescriptor class]]) { MTL4AccelerationStructureMotionCurveGeometryDescriptor *x = c; x.controlPointBuffers = readable(x.controlPointBuffers, table); x.radiusBuffers = readable(x.radiusBuffers, table); }
+            [list addObject:c];
+        }
+        p.geometryDescriptors = list;
+        return p;
+    }
     MTL4InstanceAccelerationStructureDescriptor *m;
     if (indirect) {
         MTL4IndirectInstanceAccelerationStructureDescriptor *s = (id)d;
@@ -384,11 +414,11 @@ static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4Acce
                 [list addObject:o];
             } else if ([g isKindOfClass:[MTL4AccelerationStructureMotionTriangleGeometryDescriptor class]]) {
                 MTL4AccelerationStructureMotionTriangleGeometryDescriptor *t = (id)g; MTLAccelerationStructureMotionTriangleGeometryDescriptor *o = [MTLAccelerationStructureMotionTriangleGeometryDescriptor descriptor];
-                commonGeometry(o, g); o.vertexBuffers = keyframes(t.vertexBuffers, frames); TRIANGLES(o, t);
+                commonGeometry(o, g); o.vertexBuffers = keyframes(t.vertexBuffers, frames, fill); TRIANGLES(o, t);
                 [list addObject:o];
             } else if ([g isKindOfClass:[MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor class]]) {
                 MTL4AccelerationStructureMotionBoundingBoxGeometryDescriptor *t = (id)g; MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor *o = [MTLAccelerationStructureMotionBoundingBoxGeometryDescriptor descriptor];
-                commonGeometry(o, g); o.boundingBoxBuffers = keyframes(t.boundingBoxBuffers, frames); o.boundingBoxStride = t.boundingBoxStride; o.boundingBoxCount = t.boundingBoxCount;
+                commonGeometry(o, g); o.boundingBoxBuffers = keyframes(t.boundingBoxBuffers, frames, fill); o.boundingBoxStride = t.boundingBoxStride; o.boundingBoxCount = t.boundingBoxCount;
                 [list addObject:o];
             } else if ([g isKindOfClass:[MTL4AccelerationStructureCurveGeometryDescriptor class]]) {
                 MTL4AccelerationStructureCurveGeometryDescriptor *t = (id)g; MTLAccelerationStructureCurveGeometryDescriptor *o = [MTLAccelerationStructureCurveGeometryDescriptor descriptor];
@@ -398,7 +428,7 @@ static MTLAccelerationStructureDescriptor *convertAS(id<MTLDevice> dev, MTL4Acce
             } else if ([g isKindOfClass:[MTL4AccelerationStructureMotionCurveGeometryDescriptor class]]) {
                 MTL4AccelerationStructureMotionCurveGeometryDescriptor *t = (id)g; MTLAccelerationStructureMotionCurveGeometryDescriptor *o = [MTLAccelerationStructureMotionCurveGeometryDescriptor descriptor];
                 commonGeometry(o, g); CURVES(o, t);
-                o.controlPointBuffers = keyframes(t.controlPointBuffers, frames); o.radiusBuffers = keyframes(t.radiusBuffers, frames);
+                o.controlPointBuffers = keyframes(t.controlPointBuffers, frames, fill); o.radiusBuffers = keyframes(t.radiusBuffers, frames, fill);
                 [list addObject:o];
             } else { unsupported("this kind of geometry"); return nil; }
         }

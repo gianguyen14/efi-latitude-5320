@@ -99,6 +99,29 @@ kernel void wexml_matmul(constant Matmul &p [[buffer(0)]], const device float *a
         sum += a[p.oa + (p.ta ? k * p.rows + r : r * p.inner + k)] * b[p.ob + (p.tb ? c * p.inner + k : k * p.cols + c)];
     o[p.oo + g] = sum;
 }
+// the same product, each thread computing a block of 4 rows by 4 columns: the 16 results share 8 loads instead of 32
+kernel void wexml_matmul4(constant Matmul &p [[buffer(0)]], const device float *a [[buffer(1)]], const device float *b [[buffer(2)]],
+                          device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base;
+    uint blocks = (p.cols + 3) / 4;
+    uint r0 = (g / blocks) * 4, c0 = (g % blocks) * 4;
+    uint nr = min(4u, p.rows - r0), nc = min(4u, p.cols - c0);
+    float sum[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    for (uint k = 0; k < p.inner; k++) {
+        float x[4], y[4];
+        for (uint i = 0; i < 4; i++) x[i] = i < nr ? a[p.oa + (p.ta ? k * p.rows + r0 + i : (r0 + i) * p.inner + k)] : 0;
+        if (!p.tb && nc == 4 && ((p.ob + k * p.cols + c0) & 3) == 0) {   // four columns in a row of memory: one load
+            float4 v = *(const device float4 *)(b + p.ob + k * p.cols + c0);
+            y[0] = v.x; y[1] = v.y; y[2] = v.z; y[3] = v.w;
+        } else {
+            for (uint j = 0; j < 4; j++) y[j] = j < nc ? b[p.ob + (p.tb ? (c0 + j) * p.inner + k : k * p.cols + c0 + j)] : 0;
+        }
+        for (uint i = 0; i < 4; i++)
+            for (uint j = 0; j < 4; j++) sum[i][j] += x[i] * y[j];
+    }
+    for (uint i = 0; i < nr; i++)
+        for (uint j = 0; j < nc; j++) o[p.oo + (r0 + i) * p.cols + c0 + j] = sum[i][j];
+}
 struct Softmax { uint len, stride; };
 kernel void wexml_softmax(constant Softmax &p [[buffer(0)]], const device float *a [[buffer(1)]], device float *o [[buffer(3)]],
                           constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
@@ -124,6 +147,30 @@ kernel void wexml_conv(constant Conv &p [[buffer(0)]], const device float *x [[b
             }
     }
     o[g] = sum;
+}
+// the same convolution, each thread making 4 output channels (the weights are laid out so that they are 4 floats in a row): the
+// input value is loaded once for 4 results. Used when a group holds a multiple of 4 output channels.
+kernel void wexml_conv4(constant Conv &p [[buffer(0)]], const device float *x [[buffer(1)]], const device float *w [[buffer(2)]],
+                        device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base;
+    uint blocks = p.co / 4;
+    uint q = g % p.ow, r = (g / p.ow) % p.oh, c = ((g / (p.ow * p.oh)) % blocks) * 4, b = g / (p.ow * p.oh * blocks);
+    float4 sum = 0;
+    uint group = c / p.perGroup;
+    for (uint k = 0; k < p.ci; k++) {
+        const device float *plane = x + (b * p.cin + group * p.ci + k) * p.H * p.W;
+        for (uint u = 0; u < p.kh; u++) {
+            int y = int(r * p.sh + u * p.dh) - int(p.top);
+            if (y < 0 || y >= int(p.H)) continue;
+            for (uint t = 0; t < p.kw; t++) {
+                int z = int(q * p.sw + t * p.dw) - int(p.left);
+                if (z < 0 || z >= int(p.W)) continue;
+                sum += plane[y * p.W + z] * *(const device float4 *)(w + ((u * p.kw + t) * p.ci + k) * p.co + c);
+            }
+        }
+    }
+    uint plane = p.oh * p.ow, at = (b * p.co + c) * plane + r * p.ow + q;
+    o[at] = sum.x; o[at + plane] = sum.y; o[at + 2 * plane] = sum.z; o[at + 3 * plane] = sum.w;
 }
 // reductions: kept dimensions pick the result element, the others are walked. mode 0 sum, 1 mean, 2 max, 3 mean of (x - m)^2, 4 min, 5 argmax, 6 argmin, 7 product, 8 log of the sum of exp
 struct Reduce { uint kn[6], ks[6], rn[6], rs[6]; uint count, mode; };
@@ -791,14 +838,15 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
             bool ta = [node.attrs containsString:@"transpose_lhs = true"], tb = [node.attrs containsString:@"transpose_rhs = true"];
             long rows = s[s.size() - 2], cols = s[s.size() - 1], inner = as[as.size() - (ta ? 2 : 1)];
             std::vector<long> batch(s.begin(), s.end() - 2), abatch(as.begin(), as.end() - 2), bbatch(bs.begin(), bs.end() - 2);
-            if (!use(@"wexml_matmul")) return @"no pipeline";
+            if (!use(@"wexml_matmul4")) return @"no pipeline";
+            cost *= 8;   // a thread now makes 16 results
             for (long m = 0; m < count(batch); m++) {
                 uint32_t p[8] = {(uint32_t)cols, (uint32_t)inner, (uint32_t)rows, ta, tb,
                                  (uint32_t)(broadcast(m, batch, abatch) * as[as.size() - 2] * as[as.size() - 1]),
                                  (uint32_t)(broadcast(m, batch, bbatch) * bs[bs.size() - 2] * bs[bs.size() - 1]),
                                  (uint32_t)(m * rows * cols)};
                 bytes(p, sizeof p);
-                run(rows * cols);
+                run(((rows + 3) / 4) * ((cols + 3) / 4));
             }
         } else if ([op isEqual:@"conv_2d"]) {
             const std::vector<long> &xs = a.t.shape, &w = g.nodes[node.in[1]].t.shape;
@@ -809,9 +857,10 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
                               (uint32_t)xs[1], (uint32_t)node.t.shape[2], (uint32_t)node.t.shape[3], (uint32_t)(w[3] / (long)groups[0]),
                               (uint32_t)stride[2], (uint32_t)stride[3], (uint32_t)dil[2], (uint32_t)dil[3],
                               (uint32_t)(valid ? 0 : pad[4]), (uint32_t)(valid ? 0 : pad[6])};
-            if (!use(@"wexml_conv")) return @"no pipeline";
+            bool four = p[9] % 4 == 0 && w[3] % 4 == 0;   // groups of whole 4-channel blocks (the weights' float4 loads are then aligned)
+            if (!use(four ? @"wexml_conv4" : @"wexml_conv")) return @"no pipeline";
             bytes(p, sizeof p);
-            run(n);
+            run(four ? n / 4 : n);
         } else {
             return [@"no kernel for mps." stringByAppendingString:op];
         }

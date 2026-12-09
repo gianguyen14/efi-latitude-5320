@@ -54,7 +54,11 @@ static NSData *onGPU(NSURL *package, NSData *x, unsigned long outLength, NSStrin
     cb = live;
     [cb commit];
     [cb waitUntilCompleted];
-    if (getenv("WEXML_TIME")) printf("GPU time %.1f ms\n", 1000 * (cb.GPUEndTime - cb.GPUStartTime));
+    if (getenv("WEXML_TIME")) {   // all the command buffers: first start to last end, and what the GPU spent in them
+        double busy = cb.GPUEndTime - cb.GPUStartTime, from = earlier.count ? [earlier[0] GPUStartTime] : cb.GPUStartTime;
+        for (id<MTLCommandBuffer> b in earlier) busy += b.GPUEndTime - b.GPUStartTime;
+        printf("GPU time %.1f ms (first start to last end %.1f ms)\n", 1000 * busy, 1000 * (cb.GPUEndTime - from));
+    }
     for (id<MTLCommandBuffer> b in earlier)
         if (b.error) { *why = b.error.localizedDescription; return nil; }
     if (getenv("WEXML_TIME") && cuts) printf("cut into %d command buffers\n", cuts + 1);
@@ -90,6 +94,11 @@ static bool check(NSString *dir, NSString *name) {
     }
     id<MLFeatureProvider> in = [[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: x} error:&e];
     id<MLFeatureProvider> result = [model predictionFromFeatures:in error:&e];
+    if (getenv("WEXML_TIME")) {   // wall clock of the reference, best of 3
+        double best = 1e9;
+        for (int k = 0; k < 3; k++) { CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); [model predictionFromFeatures:in error:&e]; best = MIN(best, CFAbsoluteTimeGetCurrent() - t0); }
+        printf("Core ML (CPU only) %.1f ms\n", 1000 * best);
+    }
     MLMultiArray *y = [[result featureValueForName:outName] multiArrayValue];
     // a classifier answers with probabilities by label; the graph has them in a row of its own order: compare them sorted
     bool classes = false;
@@ -106,6 +115,11 @@ static bool check(NSString *dir, NSString *name) {
 
     NSString *why = nil;
     NSURL *package = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/%@.mtlpackage", dir, name]];
+    if (getenv("WEXML_TIME") && !gpu) {
+        double best = 1e9;
+        for (int k = 0; k < 3; k++) { CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent(); NSString *w = nil; runGraph(package, @{inName: raw}, &w); best = MIN(best, CFAbsoluteTimeGetCurrent() - t0); }
+        printf("our CPU runner (includes reading the package) %.1f ms\n", 1000 * best);
+    }
     NSData *ours = gpu ? onGPU(package, raw, y.count * (half ? 2 : 4), &why) : runGraph(package, @{inName: raw}, &why)[outName];
     if (!ours && gpu && [why containsString:@"too large for the GPU runner"]) { printf("SKIP %s: %s (the driver runs it on the CPU)\n", name.UTF8String, why.UTF8String); return true; }
     if (!ours) { printf("FAIL %s reader: %s\n", name.UTF8String, why.UTF8String); return false; }

@@ -212,7 +212,7 @@ static long viewIndex(long i, const View &v) {
 // element-wise operations; the order is the GPU kernel's numbering, from 1
 static NSArray *unaryOps() { return @[@"relu", @"sigmoid", @"tanh", @"absolute", @"square_root", @"logarithm", @"exponent", @"square", @"gelu", @"swish",
     @"sin", @"cos", @"tan", @"asin", @"acos", @"atan", @"sinh", @"cosh", @"asinh", @"atanh", @"ceil", @"floor", @"sign",
-    @"reciprocal_square_root", @"reciprocal", @"erf", @"exponent_base_2", @"relu6", @"softplus", @"softsign", @"round", @"not"]; }
+    @"reciprocal_square_root", @"reciprocal", @"erf", @"exponent_base_2", @"relu6", @"softplus", @"softsign", @"round", @"not", @"identity"]; }
 static NSArray *binaryOps() { return @[@"add", @"subtract", @"multiply", @"divide", @"maximum", @"minimum", @"leaky_relu", @"floor_divide",
     @"elu", @"greater_equal", @"greater", @"less", @"less_equal", @"equal", @"not_equal", @"and", @"or", @"power", @"modulo"]; }
 
@@ -249,6 +249,7 @@ static float unary(long kind, float x) {
         case 29: return x / (1 + std::fabs(x));
         case 30: return std::nearbyint(x);   // halves go to the even neighbour
         case 31: return x == 0;
+        case 32: return x;
         default: return x / (1 + std::exp(-x));
     }
 }

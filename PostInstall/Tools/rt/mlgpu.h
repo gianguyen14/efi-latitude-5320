@@ -24,15 +24,9 @@ static float erff(float x) {
     return x >= 0 ? 1 - r : r - 1;
 }
 // one operand: shape-indexed through strides, so this also copies, broadcasts, permutes and loads/stores tensors
-struct Element { uint n[6], a[6], b[6], o[6]; uint op, ha, ho, oa, oo; };  // ha, ho: 0 float, 1 half, 2 int
-kernel void wexml_element(constant Element &p [[buffer(0)]], const device float *a [[buffer(1)]], const device float *b [[buffer(2)]],
-                          device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
-    uint g = id + base;
-    uint rest = g, ia = p.oa, ib = 0, io = p.oo;
-    for (int d = 5; d >= 0; d--) { uint c = rest % p.n[d]; rest /= p.n[d]; ia += c * p.a[d]; ib += c * p.b[d]; io += c * p.o[d]; }
-    float x = p.ha == 1 ? float(((const device half *)a)[ia]) : p.ha == 2 ? float(((const device int *)a)[ia]) : a[ia];
-    float y = (p.op > 10 && p.op < 19) || p.op >= 60 ? b[ib] : 0;
-    switch (p.op) {
+struct Element { uint n[6], a[6], b[6], o[6]; uint op, ha, ho, oa, oo; uint ns, sc[4], sk[4]; float sv[4]; };  // ha, ho: 0 float, 1 half, 2 int; then ns more operations, each with an operand: the scalar sv, or buffer 3 + sk
+static float wexml_apply(uint op, float x, float y) {
+    switch (op) {
         case 1: x = max(x, 0.0f); break;
         case 2: x = 1 / (1 + exp(-x)); break;
         case 3: x = tanh(x); break;
@@ -65,6 +59,7 @@ kernel void wexml_element(constant Element &p [[buffer(0)]], const device float 
         case 49: x = x / (1 + fabs(x)); break;
         case 50: x = rint(x); break;
         case 51: x = x == 0 ? 1 : 0; break;
+        case 52: break;   // identity
         case 60: x = x > 0 ? x : y * (exp(x) - 1); break;
         case 61: x = x >= y ? 1 : 0; break;
         case 62: x = x > y ? 1 : 0; break;
@@ -86,6 +81,23 @@ kernel void wexml_element(constant Element &p [[buffer(0)]], const device float 
         case 18: x = floor(x / y); break;
         case 19: x = trunc(x); break;
         case 20: x = nearest_half(x); break;
+    }
+    return x;
+}
+kernel void wexml_element(constant Element &p [[buffer(0)]], const device float *a [[buffer(1)]], const device float *b [[buffer(2)]],
+                          device float *o [[buffer(3)]], const device float *s1 [[buffer(4)]], const device float *s2 [[buffer(5)]], const device float *s3 [[buffer(6)]],
+                          constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base;
+    uint rest = g, ia = p.oa, ib = 0, io = p.oo;
+    for (int d = 5; d >= 0; d--) { uint c = rest % p.n[d]; rest /= p.n[d]; ia += c * p.a[d]; ib += c * p.b[d]; io += c * p.o[d]; }
+    float x = p.ha == 1 ? float(((const device half *)a)[ia]) : p.ha == 2 ? float(((const device int *)a)[ia]) : a[ia];
+    float y = (p.op > 10 && p.op < 19) || p.op >= 60 ? b[ib] : 0;
+    x = wexml_apply(p.op, x, y);
+    for (uint t = 0; t < p.ns; t++) {   // the operations fused onto this one
+        uint c = p.sc[t];
+        float z = 0;
+        if ((c > 10 && c < 19) || c >= 60) z = p.sk[t] == 0 ? p.sv[t] : p.sk[t] == 1 ? s1[g] : p.sk[t] == 2 ? s2[g] : s3[g];
+        x = wexml_apply(c, x, z);
     }
     if (p.ho == 1) ((device half *)o)[io] = half(nearest_half(x)); else if (p.ho == 2) ((device int *)o)[io] = int(x); else o[io] = x;
 }
@@ -393,7 +405,7 @@ struct GraphTensor {
 };
 
 namespace wexml {
-struct Element { uint32_t n[6], a[6], b[6], o[6]; uint32_t op, ha, ho, oa, oo; };
+struct Element { uint32_t n[6], a[6], b[6], o[6]; uint32_t op, ha, ho, oa, oo; uint32_t ns, sc[4], sk[4]; float sv[4]; };
 struct Tern { uint32_t n[6], a[6], b[6], c[6], o[6]; uint32_t op; };
 struct Reduce { uint32_t kn[6], ks[6], rn[6], rs[6]; uint32_t count, mode; };
 struct Norm { uint32_t n[6], s[5][6]; float eps; };
@@ -513,7 +525,10 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
     };
     auto buffer = [&](id<MTLBuffer> b, int index) { bound[index] = b; };
     auto bytes = [&](const void *p, size_t n) { params.assign((const unsigned char *)p, (const unsigned char *)p + n); };
+    NSString *curOp = @"(input/output)";   // for WEXML_DISPATCHLOG
+    static bool dispatchLog = getenv("WEXML_DISPATCHLOG") != nullptr;
     auto run = [&](long threads) {
+        if (dispatchLog) fprintf(stderr, "dispatch %s %ld\n", curOp.UTF8String, threads);
         long slice = std::max((long)(budget / cost), 64L) / 64 * 64;   // a multiple of 64: kernels that share work between neighbouring threads need the groups kept whole
         for (long done = 0; done < threads; done += slice) {
             if (spent >= budget) { e = next(e); spent = 0; }
@@ -567,11 +582,26 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
         return true;
     };
 
+    // element-wise operations that follow one another are made by one kernel: each step of the graph costs a dispatch and a wait for
+    // the one before (about 30 us here), which is most of the time of a small graph
+    std::vector<int> uses(g.nodes.size(), 0);
+    for (const Node &nd : g.nodes) for (int k : nd.in) uses[k]++;
+    for (auto &out : g.outputs) uses[out.second] += 1000;
+    std::vector<bool> fused(g.nodes.size(), false);
+    struct Fuse { uint32_t ns = 0, sc[4] = {0, 0, 0, 0}, sk[4] = {0, 0, 0, 0}; float sv[4] = {0, 0, 0, 0}; id<MTLBuffer> buf[3] = {nil, nil, nil}; } fuse;
+    auto elementCode = [&](NSString *op) -> int {   // the kernel's number of an element-wise operation, 0 if it is not one
+        NSUInteger one = [unaryOps() indexOfObject:op], two = [binaryOps() indexOfObject:op];
+        if (one != NSNotFound) return one < 10 ? (int)one + 1 : (int)one + 20;
+        if (two != NSNotFound) return two < 8 ? (int)two + 11 : (int)two + 52;
+        return 0;
+    };
     for (size_t i = 0; i < g.nodes.size(); i++) {
+        if (fused[i]) continue;
         if (i && !roundHalf(i - 1)) return @"no pipeline";
         const Node &node = g.nodes[i];
         NSString *op = node.op;
         long n = count(node.t.shape);
+        curOp = op;
         if ([op isEqual:@"argument"]) continue;
         if ([op isEqual:@"constant"]) {
             value[i] = keep[@(i)];
@@ -672,14 +702,54 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
             Element p = element(node.t.shape, code);
             spread(p.a, xs, packedStrides(xs));
             spread(p.b, ys, packedStrides(ys));
+            p.ns = fuse.ns;
+            for (uint32_t t = 0; t < fuse.ns; t++) { p.sc[t] = fuse.sc[t]; p.sk[t] = fuse.sk[t]; p.sv[t] = fuse.sv[t]; }
             if (!use(@"wexml_element")) return false;
             bytes(&p, sizeof p);
             buffer(xv, 1);
             buffer(yv, 2);
             buffer(value[i], 3);
+            for (int t = 0; t < 3; t++) if (fuse.buf[t]) buffer(fuse.buf[t], 4 + t);
             run(n);
             return true;
         };
+        fuse = Fuse();
+        if ((one != NSNotFound || two != NSNotFound) && !node.half && !node.integer && !a.half && !a.integer) {
+            size_t cur = i;
+            int tensors = 0;
+            while (fuse.ns < 4) {
+                size_t j = cur + 1;
+                while (j < g.nodes.size() && [g.nodes[j].op isEqual:@"constant"]) j++;
+                if (j >= g.nodes.size() || uses[cur] != 1) break;
+                const Node &next = g.nodes[j];
+                int code = elementCode(next.op);
+                if (!code || next.half || next.integer || next.t.shape != node.t.shape || next.in.empty()) break;
+                bool binary = next.in.size() == 2, commutes = [@[@"add", @"multiply", @"maximum", @"minimum"] containsObject:next.op];
+                if (next.in.size() > 2 || (!binary && [binaryOps() indexOfObject:next.op] != NSNotFound)) break;
+                int other = -1;
+                if (binary) {
+                    if (next.in[0] == (int)cur) other = next.in[1];
+                    else if (next.in[1] == (int)cur && commutes) other = next.in[0];
+                    else break;
+                } else if (next.in[0] != (int)cur) break;
+                float scalar = 0;
+                uint32_t kind = 0;
+                if (other >= 0) {
+                    const Node &o = g.nodes[other];
+                    if ([o.op isEqual:@"constant"] && count(o.t.shape) == 1) scalar = o.t.v[0];
+                    else if (o.t.shape == node.t.shape && (size_t)other < i && !o.half && !o.integer && tensors < 3 && value[other]) { kind = 1 + tensors; fuse.buf[tensors++] = value[other]; }
+                    else break;
+                }
+                fuse.sc[fuse.ns] = code; fuse.sk[fuse.ns] = kind; fuse.sv[fuse.ns] = scalar; fuse.ns++;
+                fused[j] = true;
+                value[j] = nil;   // set once the chain's buffer exists
+                cur = j;
+            }
+            if (fuse.ns) {
+                size_t last = cur;
+                for (size_t j = i + 1; j <= last; j++) if (fused[j]) value[j] = value[i];
+            }
+        }
         if (one != NSNotFound) {
             if (!elementwise(one < 10 ? (uint32_t)one + 1 : (uint32_t)one + 20, x, a.t.shape, x, a.t.shape)) return @"no pipeline";
         } else if (two != NSNotFound) {

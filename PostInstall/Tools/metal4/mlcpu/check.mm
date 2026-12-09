@@ -69,6 +69,10 @@ static NSData *onGPU(NSURL *package, NSData *x, unsigned long outLength, NSStrin
         double busy = cb.GPUEndTime - cb.GPUStartTime, from = earlier.count ? [earlier[0] GPUStartTime] : cb.GPUStartTime;
         for (id<MTLCommandBuffer> b in earlier) busy += b.GPUEndTime - b.GPUStartTime;
         printf("GPU time %.1f ms (first start to last end %.1f ms)\n", 1000 * busy, 1000 * (cb.GPUEndTime - from));
+        if (getenv("WEXML_PROFILE")) {   // with WEXML_BUDGET=1 every dispatch is a command buffer of its own: its time, in order
+            NSMutableArray *all = [earlier mutableCopy]; [all addObject:cb];
+            for (NSUInteger k = 0; k < all.count; k++) { id<MTLCommandBuffer> b = all[k]; printf("  step %lu: %.0f us\n", (unsigned long)k, 1e6 * (b.GPUEndTime - b.GPUStartTime)); }
+        }
     }
     for (id<MTLCommandBuffer> b in earlier)
         if (b.error) { *why = b.error.localizedDescription; return nil; }

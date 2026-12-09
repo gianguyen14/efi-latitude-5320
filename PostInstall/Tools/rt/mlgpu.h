@@ -122,6 +122,36 @@ kernel void wexml_matmul4(constant Matmul &p [[buffer(0)]], const device float *
     for (uint i = 0; i < nr; i++)
         for (uint j = 0; j < nc; j++) o[p.oo + (r0 + i) * p.cols + c0 + j] = sum[i][j];
 }
+// few rows (a vector times a matrix): there are too few results for a thread each to fill the GPU, so 8 threads share a block of 4
+// columns, each summing every 8th value of the inner dimension into its own part; wexml_gemvsum adds the 8 parts. (Neither SIMD
+// shuffles nor threadgroup memory give right results on this driver, so the parts go through a buffer.)
+kernel void wexml_gemv(constant Matmul &p [[buffer(0)]], const device float *a [[buffer(1)]], const device float *b [[buffer(2)]],
+                       device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base;
+    uint lane = g % 8, c0 = (g / 8) * 4;
+    if (c0 >= p.cols) return;
+    uint nr = min(4u, p.rows), nc = min(4u, p.cols - c0);
+    float sum[4][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
+    for (uint k = lane; k < p.inner; k += 8) {
+        float y[4];
+        for (uint j = 0; j < 4; j++) y[j] = j < nc ? b[p.ob + (p.tb ? (c0 + j) * p.inner + k : k * p.cols + c0 + j)] : 0;
+        for (uint i = 0; i < 4; i++) {
+            float x = i < nr ? a[p.oa + (p.ta ? k * p.rows + i : i * p.inner + k)] : 0;
+            for (uint j = 0; j < 4; j++) sum[i][j] += x * y[j];
+        }
+    }
+    uint n = p.rows * p.cols;
+    for (uint i = 0; i < nr; i++)
+        for (uint j = 0; j < nc; j++) o[p.oo * 8 + lane * n + i * p.cols + c0 + j] = sum[i][j];
+}
+struct GemvSum { uint n, oo; };
+kernel void wexml_gemvsum(constant GemvSum &p [[buffer(0)]], const device float *parts [[buffer(1)]], device float *o [[buffer(3)]],
+                          constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base;
+    float v = 0;
+    for (uint lane = 0; lane < 8; lane++) v += parts[p.oo * 8 + lane * p.n + g];
+    o[p.oo + g] = v;
+}
 struct Softmax { uint len, stride; };
 kernel void wexml_softmax(constant Softmax &p [[buffer(0)]], const device float *a [[buffer(1)]], device float *o [[buffer(3)]],
                           constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
@@ -148,29 +178,35 @@ kernel void wexml_conv(constant Conv &p [[buffer(0)]], const device float *x [[b
     }
     o[g] = sum;
 }
-// the same convolution, each thread making 4 output channels (the weights are laid out so that they are 4 floats in a row): the
-// input value is loaded once for 4 results. Used when a group holds a multiple of 4 output channels.
+// the same convolution, each thread making 4 output channels of 4 neighbouring pixels of a row: 16 results share the loads (the weights
+// are laid out so that 4 channels are 4 floats in a row). Used when a group holds a multiple of 4 output channels.
 kernel void wexml_conv4(constant Conv &p [[buffer(0)]], const device float *x [[buffer(1)]], const device float *w [[buffer(2)]],
                         device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
     uint g = id + base;
-    uint blocks = p.co / 4;
-    uint q = g % p.ow, r = (g / p.ow) % p.oh, c = ((g / (p.ow * p.oh)) % blocks) * 4, b = g / (p.ow * p.oh * blocks);
-    float4 sum = 0;
+    uint spans = (p.ow + 3) / 4, blocks = p.co / 4;
+    uint c = (g % blocks) * 4, q0 = ((g / blocks) % spans) * 4, r = (g / (blocks * spans)) % p.oh, b = g / (blocks * spans * p.oh);   // neighbours differ in the channel block: same input, weights in a row
+    uint nq = min(4u, p.ow - q0);
+    float4 sum[4] = {0, 0, 0, 0};
     uint group = c / p.perGroup;
     for (uint k = 0; k < p.ci; k++) {
         const device float *plane = x + (b * p.cin + group * p.ci + k) * p.H * p.W;
         for (uint u = 0; u < p.kh; u++) {
             int y = int(r * p.sh + u * p.dh) - int(p.top);
             if (y < 0 || y >= int(p.H)) continue;
+            const device float *row = plane + y * p.W;
             for (uint t = 0; t < p.kw; t++) {
-                int z = int(q * p.sw + t * p.dw) - int(p.left);
-                if (z < 0 || z >= int(p.W)) continue;
-                sum += plane[y * p.W + z] * *(const device float4 *)(w + ((u * p.kw + t) * p.ci + k) * p.co + c);
+                float4 wv = *(const device float4 *)(w + ((u * p.kw + t) * p.ci + k) * p.co + c);
+                for (uint j = 0; j < 4; j++) {
+                    int z = int((q0 + j) * p.sw + t * p.dw) - int(p.left);
+                    if (j < nq && z >= 0 && z < int(p.W)) sum[j] += row[z] * wv;
+                }
             }
         }
     }
-    uint plane = p.oh * p.ow, at = (b * p.co + c) * plane + r * p.ow + q;
-    o[at] = sum.x; o[at + plane] = sum.y; o[at + 2 * plane] = sum.z; o[at + 3 * plane] = sum.w;
+    uint plane = p.oh * p.ow, at = (b * p.co + c) * plane + r * p.ow + q0;
+    for (uint j = 0; j < nq; j++) {
+        o[at + j] = sum[j].x; o[at + plane + j] = sum[j].y; o[at + 2 * plane + j] = sum[j].z; o[at + 3 * plane + j] = sum[j].w;
+    }
 }
 // reductions: kept dimensions pick the result element, the others are walked. mode 0 sum, 1 mean, 2 max, 3 mean of (x - m)^2, 4 min, 5 argmax, 6 argmin, 7 product, 8 log of the sum of exp
 struct Reduce { uint kn[6], ks[6], rn[6], rs[6]; uint count, mode; };
@@ -478,7 +514,7 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
     auto buffer = [&](id<MTLBuffer> b, int index) { bound[index] = b; };
     auto bytes = [&](const void *p, size_t n) { params.assign((const unsigned char *)p, (const unsigned char *)p + n); };
     auto run = [&](long threads) {
-        long slice = std::max((long)(budget / cost), 64L);
+        long slice = std::max((long)(budget / cost), 64L) / 64 * 64;   // a multiple of 64: kernels that share work between neighbouring threads need the groups kept whole
         for (long done = 0; done < threads; done += slice) {
             if (spent >= budget) { e = next(e); spent = 0; }
             long now = std::min(slice, threads - done);
@@ -564,8 +600,9 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
             run(n);
             continue;
         }
+        if ([op isEqual:@"cast"] && !node.integer && !node.half) { value[i] = x; continue; }   // to float32: every value is held as one already
         if ([op isEqual:@"cast"]) {
-            Element p = element(node.t.shape, node.integer ? 19 : node.half ? 20 : 0);
+            Element p = element(node.t.shape, node.integer ? 19 : 20);
             spread(p.a, a.t.shape, packedStrides(a.t.shape));
             if (!use(@"wexml_element")) return @"no pipeline";
             bytes(&p, sizeof p);
@@ -838,14 +875,30 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
             bool ta = [node.attrs containsString:@"transpose_lhs = true"], tb = [node.attrs containsString:@"transpose_rhs = true"];
             long rows = s[s.size() - 2], cols = s[s.size() - 1], inner = as[as.size() - (ta ? 2 : 1)];
             std::vector<long> batch(s.begin(), s.end() - 2), abatch(as.begin(), as.end() - 2), bbatch(bs.begin(), bs.end() - 2);
-            if (!use(@"wexml_matmul4")) return @"no pipeline";
-            cost *= 8;   // a thread now makes 16 results
+            bool vector = rows <= 4 && inner >= 128;   // see wexml_gemv
+            if (!use(vector ? @"wexml_gemv" : @"wexml_matmul4")) return @"no pipeline";
+            cost *= vector ? 1 : 8;   // a thread now makes 16 results (a vector: 16 results from every 8th of the inner dimension)
+            id<MTLBuffer> parts = vector ? make(8 * count(s)) : nil;   // the 8 partial sums of every result
             for (long m = 0; m < count(batch); m++) {
                 uint32_t p[8] = {(uint32_t)cols, (uint32_t)inner, (uint32_t)rows, ta, tb,
                                  (uint32_t)(broadcast(m, batch, abatch) * as[as.size() - 2] * as[as.size() - 1]),
                                  (uint32_t)(broadcast(m, batch, bbatch) * bs[bs.size() - 2] * bs[bs.size() - 1]),
                                  (uint32_t)(m * rows * cols)};
                 bytes(p, sizeof p);
+                if (vector) {
+                    buffer(parts, 3);
+                    run(8 * ((cols + 3) / 4));
+                    uint32_t q[2] = {(uint32_t)(rows * cols), (uint32_t)(m * rows * cols)};
+                    if (!use(@"wexml_gemvsum")) return @"no pipeline";
+                    bytes(q, sizeof q);
+                    buffer(parts, 1);
+                    buffer(value[i], 3);
+                    run(rows * cols);
+                    if (m + 1 < count(batch) && !use(@"wexml_gemv")) return @"no pipeline";
+                    buffer(x, 1);
+                    buffer(y, 2);
+                    continue;
+                }
                 run(((rows + 3) / 4) * ((cols + 3) / 4));
             }
         } else if ([op isEqual:@"conv_2d"]) {
@@ -860,7 +913,8 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
             bool four = p[9] % 4 == 0 && w[3] % 4 == 0;   // groups of whole 4-channel blocks (the weights' float4 loads are then aligned)
             if (!use(four ? @"wexml_conv4" : @"wexml_conv")) return @"no pipeline";
             bytes(p, sizeof p);
-            run(four ? n / 4 : n);
+            if (four) cost *= 4;   // a thread makes 16 results
+            run(four ? (long)xs[0] * (node.t.shape[1] / 4) * node.t.shape[2] * ((node.t.shape[3] + 3) / 4) : n);
         } else {
             return [@"no kernel for mps." stringByAppendingString:op];
         }

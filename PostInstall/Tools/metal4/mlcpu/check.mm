@@ -54,6 +54,17 @@ static NSData *onGPU(NSURL *package, NSData *x, unsigned long outLength, NSStrin
     cb = live;
     [cb commit];
     [cb waitUntilCompleted];
+    if (getenv("WEXML_TIME")) {   // what the graph is made of
+        std::map<std::string, int> ops; for (auto &n : g.nodes) ops[n.op.UTF8String]++;
+        for (auto &n : g.nodes) {
+            if ([n.op isEqual:@"constant"] || [n.op isEqual:@"argument"]) continue;
+            if (wexml::count(n.t.shape) < 20000 && ![n.op isEqual:@"matmul"]) continue;
+            printf("  %s", n.op.UTF8String); for (long d : n.t.shape) printf(" %ld", d);
+            if ([n.op isEqual:@"matmul"]) printf("  (inner %ld)", g.nodes[n.in[0]].t.shape.back());
+            printf("\n");
+        }
+        printf("%zu nodes:", g.nodes.size()); for (auto &kv : ops) printf(" %s=%d", kv.first.c_str(), kv.second); printf("\n");
+    }
     if (getenv("WEXML_TIME")) {   // all the command buffers: first start to last end, and what the GPU spent in them
         double busy = cb.GPUEndTime - cb.GPUStartTime, from = earlier.count ? [earlier[0] GPUStartTime] : cb.GPUStartTime;
         for (id<MTLCommandBuffer> b in earlier) busy += b.GPUEndTime - b.GPUStartTime;

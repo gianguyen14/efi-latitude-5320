@@ -286,9 +286,9 @@ def tokens():  # integer ids in, a table looked up, argmax out
 
 
 def unknown():  # an operation that is not written: pipeline creation must fail, with its name
-    m = Model(F32, (2, 4))
-    m.op("cumsum", (2, 4), "out", x="x", axis=m.number(1), exclusive=m.flag(False), reverse=m.flag(False))
-    return m, (2, 4)
+    m = Model(F32, (1, 3, 2, 4))   # local_response_norm becomes mps.stencil, which is not written
+    m.op("local_response_norm", (1, 3, 2, 4), "out", x="x", size=m.number(3), alpha=m.real(0.0001), beta=m.real(0.75), k=m.real(1.0))
+    return m, (1, 3, 2, 4)
 
 
 def big(k):  # one large product, for timing: rows x inner x cols = k * 200 * 200 * 1000

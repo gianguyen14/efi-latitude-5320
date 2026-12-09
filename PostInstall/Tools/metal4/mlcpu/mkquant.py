@@ -18,3 +18,4 @@ def q(name, cfg):
 q("i8", cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int8", granularity="per_channel", weight_threshold=1))
 q("i4", cto.OpLinearQuantizerConfig(mode="linear_symmetric", dtype="int4", granularity="per_block", block_size=16, weight_threshold=1))
 q("u4", cto.OpLinearQuantizerConfig(mode="linear", dtype="uint4", granularity="per_channel", weight_threshold=1))
+print("fp i8 i4 u4")

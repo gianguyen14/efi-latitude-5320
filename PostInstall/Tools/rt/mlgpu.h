@@ -63,6 +63,7 @@ kernel void wexml_element(constant Element &p [[buffer(0)]], const device float 
         case 47: x = min(max(x, 0.0f), 6.0f); break;
         case 48: x = x > 20 ? x : log(1 + exp(x)); break;
         case 49: x = x / (1 + fabs(x)); break;
+        case 50: x = rint(x); break;
         case 60: x = x > 0 ? x : y * (exp(x) - 1); break;
         case 61: x = x >= y ? 1 : 0; break;
         case 62: x = x > y ? 1 : 0; break;
@@ -73,6 +74,7 @@ kernel void wexml_element(constant Element &p [[buffer(0)]], const device float 
         case 67: x = (x != 0 && y != 0) ? 1 : 0; break;
         case 68: x = (x != 0 || y != 0) ? 1 : 0; break;
         case 69: x = pow(x, y); break;
+        case 70: x = fmod(x, y); break;
         case 11: x += y; break;
         case 12: x -= y; break;
         case 13: x *= y; break;
@@ -122,7 +124,7 @@ kernel void wexml_conv(constant Conv &p [[buffer(0)]], const device float *x [[b
     }
     o[g] = sum;
 }
-// reductions: kept dimensions pick the result element, the others are walked. mode 0 sum, 1 mean, 2 max, 3 mean of (x - m)^2, 4 min, 5 argmax, 6 argmin
+// reductions: kept dimensions pick the result element, the others are walked. mode 0 sum, 1 mean, 2 max, 3 mean of (x - m)^2, 4 min, 5 argmax, 6 argmin, 7 product, 8 log of the sum of exp
 struct Reduce { uint kn[6], ks[6], rn[6], rs[6]; uint count, mode; };
 kernel void wexml_reduce(constant Reduce &p [[buffer(0)]], const device float *a [[buffer(1)]], const device float *m [[buffer(2)]],
                          device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
@@ -130,17 +132,92 @@ kernel void wexml_reduce(constant Reduce &p [[buffer(0)]], const device float *a
     uint rest = g, base2 = 0;
     for (int d = 5; d >= 0; d--) { base2 += (rest % p.kn[d]) * p.ks[d]; rest /= p.kn[d]; }
     bool high = p.mode == 2 || p.mode == 5, low = p.mode == 4 || p.mode == 6;
-    float sum = high ? -INFINITY : low ? INFINITY : 0;
+    float sum = high ? -INFINITY : low ? INFINITY : p.mode == 7 ? 1 : 0;
     uint best = 0;
+    float peak = 0;
+    if (p.mode == 8) {
+        peak = -INFINITY;
+        for (uint k = 0; k < p.count; k++) {
+            uint left = k, at = base2;
+            for (int d = 5; d >= 0; d--) { at += (left % p.rn[d]) * p.rs[d]; left /= p.rn[d]; }
+            peak = max(peak, a[at]);
+        }
+    }
     for (uint k = 0; k < p.count; k++) {
         uint left = k, at = base2;
         for (int d = 5; d >= 0; d--) { at += (left % p.rn[d]) * p.rs[d]; left /= p.rn[d]; }
         float x = a[at];
         if (p.mode == 3) x = (x - m[g]) * (x - m[g]);
         if (high ? x > sum : low && x < sum) best = k;
-        sum = high ? max(sum, x) : low ? min(sum, x) : sum + x;
+        sum = high ? max(sum, x) : low ? min(sum, x) : p.mode == 7 ? sum * x : p.mode == 8 ? sum + exp(x - peak) : sum + x;
     }
-    o[g] = p.mode >= 5 ? float(best) : p.mode == 1 || p.mode == 3 ? sum / float(p.count) : sum;
+    if (p.mode == 8) { o[g] = log(sum) + peak; return; }
+    o[g] = p.mode == 7 ? sum : p.mode >= 5 ? float(best) : p.mode == 1 || p.mode == 3 ? sum / float(p.count) : sum;
+}
+
+// tile: result element c reads the operand at c % extent in every dimension
+struct Tile { uint n[6], s[6], a[6]; };
+kernel void wexml_tile(constant Tile &p [[buffer(0)]], const device float *x [[buffer(1)]], device float *o [[buffer(3)]],
+                       constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base, rest = g, at = 0;
+    for (int d = 5; d >= 0; d--) { uint c = rest % p.n[d]; rest /= p.n[d]; at += (c % p.s[d]) * p.a[d]; }
+    o[g] = x[at];
+}
+// cumulative sum along one axis of outer x len x inner elements
+struct Cumsum { uint len, inner, exclusive, reverse; };
+kernel void wexml_cumsum(constant Cumsum &p [[buffer(0)]], const device float *x [[buffer(1)]], device float *o [[buffer(3)]],
+                         constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base, c = g % p.inner, k = (g / p.inner) % p.len, r = g / (p.inner * p.len);
+    uint from = p.reverse ? k : 0, to = p.reverse ? p.len - 1 : k;
+    if (p.exclusive) { if (p.reverse) from++; else to = k == 0 ? 0 : k - 1; }
+    float sum = 0;
+    if (!p.exclusive || (p.reverse ? k + 1 < p.len : k > 0))
+        for (uint j = from; j <= to; j++) sum += x[(r * p.len + j) * p.inner + c];
+    o[g] = sum;
+}
+// pad with reflect (0), symmetric (1) or clampToEdge (2): the source element of every result element
+struct PadMode { uint n[6], s[6], before[6], stride[6], mode; };
+kernel void wexml_padmode(constant PadMode &p [[buffer(0)]], const device float *x [[buffer(1)]], device float *o [[buffer(3)]],
+                          constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base, rest = g, at = 0;
+    for (int d = 5; d >= 0; d--) {
+        int len = int(p.s[d]), c = int(rest % p.n[d]) - int(p.before[d]);
+        rest /= p.n[d];
+        if (p.mode == 2) c = min(max(c, 0), len - 1);
+        else for (int again = 0; again < 8 && (c < 0 || c >= len); again++)
+            c = c < 0 ? (p.mode == 0 ? -c : -c - 1) : (p.mode == 0 ? 2 * (len - 1) - c : 2 * len - 1 - c);
+        at += uint(max(c, 0)) * p.stride[d];
+    }
+    o[g] = x[at];
+}
+// gather_nd: rows of coordinates (k each, the first k dimensions of x), each picking `inner` elements
+struct GatherND { uint k, inner, shape[6], stride[6]; };
+kernel void wexml_gathernd(constant GatherND &p [[buffer(0)]], const device float *x [[buffer(1)]], const device float *index [[buffer(2)]],
+                           device float *o [[buffer(3)]], constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base, row = g / p.inner, j = g % p.inner, at = j;
+    bool ok = true;
+    for (uint d = 0; d < p.k; d++) {
+        int c = int(index[row * p.k + d]);
+        if (c < 0) c += int(p.shape[d]);
+        ok = ok && c >= 0 && c < int(p.shape[d]);
+        at += uint(max(c, 0)) * p.stride[d];
+    }
+    o[g] = ok ? x[at] : 0;
+}
+// sort and top_k along an axis: each operand element finds its rank (ties by position) and, when it is kept, goes there
+struct Sort { uint len, inner, keep, descending, indices; };
+kernel void wexml_sort(constant Sort &p [[buffer(0)]], const device float *x [[buffer(1)]], device float *o [[buffer(3)]],
+                       constant uint &base [[buffer(7)]], uint id [[thread_position_in_grid]]) {
+    uint g = id + base, c = g % p.inner, k = (g / p.inner) % p.len, r = g / (p.inner * p.len);
+    const device float *lane = x + r * p.len * p.inner + c;
+    float v = lane[k * p.inner];
+    uint rank = 0;
+    for (uint j = 0; j < p.len; j++) {
+        float w = lane[j * p.inner];
+        bool before = p.descending ? w > v : w < v;
+        rank += (before || (w == v && j < k)) ? 1 : 0;
+    }
+    if (rank < p.keep) o[(r * p.keep + rank) * p.inner + c] = p.indices ? float(k) : v;
 }
 struct Norm { uint n[6], s[5][6]; float eps; };
 // three operands through strides: select (a: condition) and sigmoid_hard (a: x, b: alpha, c: beta)
@@ -236,6 +313,9 @@ struct Element { uint32_t n[6], a[6], b[6], o[6]; uint32_t op, ha, ho, oa, oo; }
 struct Tern { uint32_t n[6], a[6], b[6], c[6], o[6]; uint32_t op; };
 struct Reduce { uint32_t kn[6], ks[6], rn[6], rs[6]; uint32_t count, mode; };
 struct Norm { uint32_t n[6], s[5][6]; float eps; };
+struct Tile { uint32_t n[6], s[6], a[6]; };
+struct PadMode { uint32_t n[6], s[6], before[6], stride[6], mode; };
+struct GatherND { uint32_t k, inner, shape[6], stride[6]; };
 // the kept and the walked dimensions of an operand, for a reduction over the dimensions marked in gone
 static Reduce reduction(const std::vector<long> &shape, const std::vector<bool> &gone, uint32_t mode) {
     Reduce p = {};
@@ -295,6 +375,10 @@ static double graphSteps(const Graph &g, const Node &node) {
     if ([node.op isEqual:@"softmax"] && node.in.size() == 2) {
         long axis = (long)g.nodes[node.in[1]].t.v[0];
         return 3.0 * node.t.shape[axis < 0 ? axis + (long)node.t.shape.size() : axis];
+    }
+    if ([node.op isEqual:@"cumulative_sum"] || [node.op isEqual:@"sort"] || [node.op isEqual:@"top_k"]) {
+        long axis = (long)g.nodes[node.in[1]].t.v[0], rank = g.nodes[node.in[0]].t.shape.size();
+        return g.nodes[node.in[0]].t.shape[axis < 0 ? axis + rank : axis];
     }
     if (([node.op hasPrefix:@"reduction_"] || [node.op isEqual:@"instance_norm"]) && node.in.size() == 2) {
         std::vector<bool> gone;
@@ -455,7 +539,7 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
             run(n);
             continue;
         }
-        if ([op isEqual:@"pad"]) {  // fill with the value, then copy x to its place
+        if ([op isEqual:@"pad"] && [node.attrs containsString:@"<constant>"]) {  // fill with the value, then copy x to its place
             Element fill = element(node.t.shape, 0);
             if (!use(@"wexml_element")) return @"no pipeline";
             bytes(&fill, sizeof fill);
@@ -535,7 +619,7 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
         } else if ([op hasPrefix:@"reduction_"]) {
             std::vector<bool> gone;
             axesOf(g.nodes[node.in[1]].t, a.t.shape.size(), gone);
-            NSUInteger mode = [@[@"reduction_sum", @"reduction_mean", @"reduction_max", @"", @"reduction_min", @"reduction_argmax", @"reduction_argmin"] indexOfObject:op];
+            NSUInteger mode = [@[@"reduction_sum", @"reduction_mean", @"reduction_max", @"", @"reduction_min", @"reduction_argmax", @"reduction_argmin", @"reduction_prod", @"reduction_logsumexp"] indexOfObject:op];
             if (mode == NSNotFound) return [@"no kernel for mps." stringByAppendingString:op];
             Reduce p = reduction(a.t.shape, gone, (uint32_t)mode);
             if (!use(@"wexml_reduce")) return @"no pipeline";
@@ -600,6 +684,80 @@ static NSString *graphEncode(const Graph &g, id<MTLLibrary> kernels, id<MTLCompu
                 buffer(value[node.in[k]], 2);
                 run(count(s));
             }
+        } else if ([op isEqual:@"reverse"]) {   // a view with negative strides (the arithmetic wraps, so the sums come out right)
+            const std::vector<long> &s = a.t.shape;
+            std::vector<long> stride = packedStrides(s);
+            long at = 0;
+            for (float f : g.nodes[node.in[1]].t.v) {
+                long d = (long)f < 0 ? (long)f + (long)s.size() : (long)f;
+                at += (s[d] - 1) * stride[d];
+                stride[d] = -stride[d];
+            }
+            Element p = element(s, 0);
+            spread(p.a, s, stride);
+            p.oa = (uint32_t)at;
+            if (!use(@"wexml_element")) return @"no pipeline";
+            bytes(&p, sizeof p);
+            run(n);
+        } else if ([op isEqual:@"tile"]) {
+            Element dims = element(node.t.shape, 0);
+            Tile p = {};
+            std::copy_n(dims.n, 6, p.n);
+            std::vector<long> as = packedStrides(a.t.shape);
+            for (int d = 0; d < 6; d++) {
+                long e = (long)a.t.shape.size() - 6 + d;
+                p.s[d] = e < 0 ? 1 : a.t.shape[e];
+                p.a[d] = e < 0 ? 0 : as[e];
+            }
+            if (!use(@"wexml_tile")) return @"no pipeline";
+            bytes(&p, sizeof p);
+            run(n);
+        } else if ([op isEqual:@"cumulative_sum"] || [op isEqual:@"sort"] || [op isEqual:@"top_k"]) {
+            long rank = a.t.shape.size(), axis = (long)g.nodes[node.in[1]].t.v[0];
+            if (axis < 0) axis += rank;
+            long len = a.t.shape[axis], inner = 1;
+            for (long d = axis + 1; d < rank; d++) inner *= a.t.shape[d];
+            if ([op isEqual:@"cumulative_sum"]) {
+                uint32_t p[4] = {(uint32_t)len, (uint32_t)inner, (uint32_t)[node.attrs containsString:@"exclusive"], (uint32_t)[node.attrs containsString:@"reverse"]};
+                if (!use(@"wexml_cumsum")) return @"no pipeline";
+                bytes(p, sizeof p);
+                run(n);
+            } else {
+                bool topk = [op isEqual:@"top_k"];
+                uint32_t p[5] = {(uint32_t)len, (uint32_t)inner, (uint32_t)(topk ? (long)g.nodes[node.in[2]].t.v[0] : len),
+                                 (uint32_t)(topk || [node.attrs containsString:@"descending"]), (uint32_t)[node.attrs containsString:@"WEXRESULT=1"]};
+                if (!use(@"wexml_sort")) return @"no pipeline";
+                bytes(p, sizeof p);
+                run(count(a.t.shape));
+            }
+        } else if ([op isEqual:@"pad"]) {   // reflect, symmetric or clampToEdge
+            int mode = [node.attrs containsString:@"<reflect>"] ? 0 : [node.attrs containsString:@"<symmetric>"] ? 1 : 2;
+            PadMode p = {};
+            Element dims = element(node.t.shape, 0);
+            std::copy_n(dims.n, 6, p.n);
+            std::vector<long> as = packedStrides(a.t.shape);
+            const std::vector<float> &pad = g.nodes[node.in[1]].t.v;
+            for (int d = 0; d < 6; d++) {
+                long e = (long)a.t.shape.size() - 6 + d;
+                p.s[d] = e < 0 ? 1 : a.t.shape[e];
+                p.stride[d] = e < 0 ? 0 : as[e];
+                p.before[d] = e < 0 ? 0 : (long)pad[2 * e];
+            }
+            p.mode = mode;
+            if (!use(@"wexml_padmode")) return @"no pipeline";
+            bytes(&p, sizeof p);
+            run(n);
+        } else if ([op isEqual:@"gather_nd"]) {
+            const std::vector<long> &is = g.nodes[node.in[1]].t.shape, &xs = a.t.shape;
+            GatherND p = {};
+            p.k = is.back();
+            p.inner = 1;
+            for (long d = p.k; d < (long)xs.size(); d++) p.inner *= xs[d];
+            std::vector<long> st = packedStrides(xs);
+            for (uint32_t d = 0; d < p.k && d < 6; d++) { p.shape[d] = xs[d]; p.stride[d] = st[d]; }
+            if (p.k > 6 || !use(@"wexml_gathernd")) return @"no pipeline";
+            bytes(&p, sizeof p);
+            run(n);
         } else if ([op isEqual:@"gather"]) {
             long axis = (long)g.nodes[node.in[2]].t.v[0];
             if (axis < 0) axis += a.t.shape.size();

@@ -1013,7 +1013,7 @@ static int mlRun(NSString *dir, NSString *name, int layout) {
         if (wrong) printf("ml %s layout %d: %d wrong of %lu, got %s want %s\n", name.UTF8String, layout, wrong, (unsigned long)count[1], [got componentsJoinedByString:@" "].UTF8String, [want componentsJoinedByString:@" "].UTF8String);
         return wrong;
     }
-    MLMultiArray *y = [[result featureValueForName:@"out"] multiArrayValue];
+    MLMultiArray *y = [[result featureValueForName:model.modelDescription.outputDescriptionsByName.allKeys.firstObject] multiArrayValue];
     if (!y || (NSUInteger)y.count != count[1]) return -2;
     int bad = 0;
     for (NSUInteger k = 0; k < count[1]; k++) {
@@ -1029,12 +1029,16 @@ static int mlRun(NSString *dir, NSString *name, int layout) {
 static int mlCase(void) {
     const char *dir = getenv("WEXML_DIR"); if (!dir) return -3;
     int bad = 0, layouts = getenv("WEXML_CPU") ? 2 : 3;
-    for (NSString *name in @[@"mlp", @"half", @"mix", @"conv", @"math", @"math2", @"act", @"cmp", @"reduce", @"pool", @"edge", @"edgehalf", @"shapes", @"deconv", @"tokens", @"quant", @"quanth"])
+    NSMutableArray *names = [@[@"mlp", @"half", @"mix", @"conv", @"math", @"math2", @"act", @"cmp", @"reduce", @"pool", @"edge", @"edgehalf", @"shapes", @"deconv", @"tokens", @"quant", @"quanth"] mutableCopy];
+    if (getenv("WEXML_EXTRA")) [names addObjectsFromArray:[@(getenv("WEXML_EXTRA")) componentsSeparatedByString:@" "]];   // models coremltools made
+    for (NSString *name in names) {
+        if (!name.length) continue;
         for (int layout = 0; layout < layouts; layout++) {
             int r = mlRun(@(dir), name, layout);
             if (r == -2) return -2;
             if (r > 0) bad += r;
         }
+    }
     int others = 0;
     for (NSString *name in @[@"real1", @"real2", @"real3"]) {
         if (![NSFileManager.defaultManager fileExistsAtPath:[NSString stringWithFormat:@"%s/%@.mtlpackage", dir, name]]) continue;

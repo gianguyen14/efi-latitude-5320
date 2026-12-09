@@ -211,9 +211,9 @@ static long viewIndex(long i, const View &v) {
 // element-wise operations; the order is the GPU kernel's numbering, from 1
 static NSArray *unaryOps() { return @[@"relu", @"sigmoid", @"tanh", @"absolute", @"square_root", @"logarithm", @"exponent", @"square", @"gelu", @"swish",
     @"sin", @"cos", @"tan", @"asin", @"acos", @"atan", @"sinh", @"cosh", @"asinh", @"atanh", @"ceil", @"floor", @"sign",
-    @"reciprocal_square_root", @"reciprocal", @"erf", @"exponent_base_2", @"relu6", @"softplus", @"softsign"]; }
+    @"reciprocal_square_root", @"reciprocal", @"erf", @"exponent_base_2", @"relu6", @"softplus", @"softsign", @"round"]; }
 static NSArray *binaryOps() { return @[@"add", @"subtract", @"multiply", @"divide", @"maximum", @"minimum", @"leaky_relu", @"floor_divide",
-    @"elu", @"greater_equal", @"greater", @"less", @"less_equal", @"equal", @"not_equal", @"and", @"or", @"power"]; }
+    @"elu", @"greater_equal", @"greater", @"less", @"less_equal", @"equal", @"not_equal", @"and", @"or", @"power", @"modulo"]; }
 
 static float unary(long kind, float x) {
     switch (kind) {
@@ -246,6 +246,7 @@ static float unary(long kind, float x) {
         case 27: return std::min(std::max(x, 0.f), 6.f);
         case 28: return x > 20 ? x : std::log1p(std::exp(x));
         case 29: return x / (1 + std::fabs(x));
+        case 30: return std::nearbyint(x);   // halves go to the even neighbour
         default: return x / (1 + std::exp(-x));
     }
 }
@@ -269,6 +270,7 @@ static float binary(long kind, float a, float b) {
         case 14: return a != b;
         case 15: return a != 0 && b != 0;
         case 16: return a != 0 || b != 0;
+        case 18: return std::fmod(a, b);   // the result has the dividend's sign, as in Core ML
         default: return std::pow(a, b);
     }
 }
@@ -282,6 +284,25 @@ static bool apply(NSString *op, NSString *attrs, const std::vector<const Tensor 
         View v;
         if (!viewOf(op, attrs, in[0]->shape, in, o.shape, v) || count(v.shape) != n) return false;
         for (long i = 0; i < n; i++) out[i] = in[0]->v[viewIndex(i, v)];
+    } else if (args == 3 && [op isEqual:@"pad"] && ![attrs containsString:@"<constant>"]) {   // reflect, symmetric, clampToEdge
+        const Tensor &x = *in[0];
+        long rank = x.shape.size();
+        int mode = [attrs containsString:@"<reflect>"] ? 0 : [attrs containsString:@"<symmetric>"] ? 1 : [attrs containsString:@"<clampToEdge>"] ? 2 : -1;
+        if (mode < 0 || (long)o.shape.size() != rank || (long)in[1]->v.size() != 2 * rank) return false;
+        for (long i = 0; i < n; i++) {
+            long rest = i, at = 0, scale = 1;
+            for (long d = rank - 1; d >= 0; d--) {
+                long len = x.shape[d], c = rest % o.shape[d] - (long)in[1]->v[2 * d];
+                rest /= o.shape[d];
+                if (mode == 2) c = std::min(std::max(c, 0L), len - 1);
+                else for (int again = 0; again < 8 && (c < 0 || c >= len); again++)
+                    c = c < 0 ? (mode == 0 ? -c : -c - 1) : (mode == 0 ? 2 * (len - 1) - c : 2 * len - 1 - c);
+                if (c < 0 || c >= len) return false;
+                at += c * scale;
+                scale *= len;
+            }
+            out[i] = x.v[at];
+        }
     } else if (args == 3 && [op isEqual:@"pad"] && [attrs containsString:@"<constant>"]) {  // x, before/after per dimension, value
         const Tensor &x = *in[0];
         long rank = x.shape.size();
@@ -377,14 +398,112 @@ static bool apply(NSString *op, NSString *attrs, const std::vector<const Tensor 
         for (long i = 0; i < n; i++)
             out[i] = std::min(std::max(in[0]->v[broadcast(i, o.shape, in[0]->shape)], in[1]->v[broadcast(i, o.shape, in[1]->shape)]),
                               in[2]->v[broadcast(i, o.shape, in[2]->shape)]);
-    } else if (args == 2 && ([op isEqual:@"reduction_mean"] || [op isEqual:@"reduction_sum"] || [op isEqual:@"reduction_max"] || [op isEqual:@"reduction_min"])) {
+    } else if (args == 2 && [op isEqual:@"cumulative_sum"]) {   // x, axis; attributes exclusive and reverse
+        const Tensor &x = *in[0];
+        long rank = x.shape.size(), axis = (long)in[1]->v[0];
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank || (long)x.v.size() != n) return false;
+        long outer = 1, inner = 1, len = x.shape[axis];
+        for (long d = 0; d < axis; d++) outer *= x.shape[d];
+        for (long d = axis + 1; d < rank; d++) inner *= x.shape[d];
+        bool exclusive = [attrs containsString:@"exclusive"], reverse = [attrs containsString:@"reverse"];
+        for (long r = 0; r < outer; r++)
+            for (long c = 0; c < inner; c++) {
+                float sum = 0;
+                for (long k = 0; k < len; k++) {
+                    long at = (r * len + (reverse ? len - 1 - k : k)) * inner + c;
+                    if (exclusive) { out[at] = sum; sum += x.v[at]; }
+                    else { sum += x.v[at]; out[at] = sum; }
+                }
+            }
+    } else if (args == 2 && [op isEqual:@"reverse"]) {   // x, axes
+        const Tensor &x = *in[0];
+        long rank = x.shape.size();
+        std::vector<bool> flip(rank, false);
+        for (float a : in[1]->v) { long d = (long)a < 0 ? (long)a + rank : (long)a; if (d < 0 || d >= rank) return false; flip[d] = true; }
+        if ((long)x.v.size() != n) return false;
+        for (long i = 0; i < n; i++) {
+            long rest = i, at = 0, scale = 1;
+            for (long d = rank - 1; d >= 0; d--) {
+                long c = rest % x.shape[d];
+                rest /= x.shape[d];
+                at += (flip[d] ? x.shape[d] - 1 - c : c) * scale;
+                scale *= x.shape[d];
+            }
+            out[i] = x.v[at];
+        }
+    } else if (args == 2 && [op isEqual:@"tile"]) {   // x, repeats per dimension
+        const Tensor &x = *in[0];
+        long rank = x.shape.size();
+        if ((long)o.shape.size() != rank || (long)in[1]->v.size() != rank) return false;
+        for (long i = 0; i < n; i++) {
+            long rest = i, at = 0, scale = 1;
+            for (long d = rank - 1; d >= 0; d--) {
+                at += (rest % o.shape[d] % x.shape[d]) * scale;
+                rest /= o.shape[d];
+                scale *= x.shape[d];
+            }
+            out[i] = x.v[at];
+        }
+    } else if (args == 2 && [op isEqual:@"gather_nd"] && [attrs containsString:@"batch_dims = 0"]) {   // x, indices (last dimension: coordinates)
+        const Tensor &x = *in[0], &ix = *in[1];
+        long rank = x.shape.size(), k = ix.shape.empty() ? 0 : ix.shape.back();
+        if (k < 1 || k > rank) return false;
+        long inner = 1, rows = ix.v.size() / k;
+        for (long d = k; d < rank; d++) inner *= x.shape[d];
+        if (rows * inner != n) return false;
+        for (long r = 0; r < rows; r++) {
+            long at = 0, scale = inner;
+            for (long d = k - 1; d >= 0; d--) {
+                long c = (long)ix.v[r * k + d];
+                if (c < 0) c += x.shape[d];
+                if (c < 0 || c >= x.shape[d]) { at = -1; break; }
+                at += c * scale;
+                scale *= x.shape[d];
+            }
+            for (long j = 0; j < inner; j++) out[r * inner + j] = at < 0 ? 0 : x.v[at + j];
+        }
+    } else if ((args == 3 && [op isEqual:@"top_k"]) || (args == 2 && [op isEqual:@"sort"])) {   // x, axis, k  |  x, axis
+        const Tensor &x = *in[0];
+        long rank = x.shape.size(), axis = (long)in[1]->v[0];
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank) return false;
+        long len = x.shape[axis], inner = 1, outer = 1;
+        for (long d = axis + 1; d < rank; d++) inner *= x.shape[d];
+        for (long d = 0; d < axis; d++) outer *= x.shape[d];
+        bool topk = [op isEqual:@"top_k"], descending = topk || [attrs containsString:@"descending"], indices = [attrs containsString:@"WEXRESULT=1"];
+        long keep = topk ? (long)in[2]->v[0] : len;
+        if (keep < 0 || keep > len || outer * keep * inner != n) return false;
+        std::vector<long> order(len);
+        for (long r = 0; r < outer; r++)
+            for (long c = 0; c < inner; c++) {
+                for (long k = 0; k < len; k++) order[k] = k;
+                const float *lane = x.v.data() + r * len * inner + c;
+                std::stable_sort(order.begin(), order.end(), [&](long a, long b) {
+                    return descending ? lane[a * inner] > lane[b * inner] : lane[a * inner] < lane[b * inner];
+                });
+                for (long k = 0; k < keep; k++) out[(r * keep + k) * inner + c] = indices ? (float)order[k] : lane[order[k] * inner];
+            }
+    } else if (args == 2 && ([op isEqual:@"reduction_mean"] || [op isEqual:@"reduction_sum"] || [op isEqual:@"reduction_max"] || [op isEqual:@"reduction_min"] ||
+                         [op isEqual:@"reduction_prod"] || [op isEqual:@"reduction_logsumexp"])) {
         std::vector<bool> gone;
         if (!axesOf(*in[1], in[0]->shape.size(), gone) || !n) return false;
-        bool top = [op isEqual:@"reduction_max"], low = [op isEqual:@"reduction_min"];
+        bool top = [op isEqual:@"reduction_max"] || [op isEqual:@"reduction_logsumexp"], low = [op isEqual:@"reduction_min"];
+        bool product = [op isEqual:@"reduction_prod"], logsum = [op isEqual:@"reduction_logsumexp"];
         if (top || low) std::fill(o.v.begin(), o.v.end(), top ? -INFINITY : INFINITY);
+        if (product) std::fill(o.v.begin(), o.v.end(), 1.f);
         for (long i = 0; i < (long)in[0]->v.size(); i++) {
             float &r = o.v[reducedIndex(i, in[0]->shape, gone)];
-            r = top ? std::max(r, in[0]->v[i]) : low ? std::min(r, in[0]->v[i]) : r + in[0]->v[i];
+            r = top ? std::max(r, in[0]->v[i]) : low ? std::min(r, in[0]->v[i]) : product ? r * in[0]->v[i] : r + in[0]->v[i];
+        }
+        if (logsum) {   // log(sum(exp(x - max))) + max
+            std::vector<float> peak = o.v;
+            std::fill(o.v.begin(), o.v.end(), 0.f);
+            for (long i = 0; i < (long)in[0]->v.size(); i++) {
+                long k = reducedIndex(i, in[0]->shape, gone);
+                o.v[k] += std::exp(in[0]->v[i] - peak[k]);
+            }
+            for (long i = 0; i < n; i++) out[i] = std::log(out[i]) + peak[i];
         }
         if ([op isEqual:@"reduction_mean"])
             for (long i = 0; i < n; i++) out[i] /= (float)(in[0]->v.size() / n);
@@ -627,6 +746,26 @@ static NSString *graphParse(NSURL *package, Graph &g) {
         }
         NSArray *two = match(@"^(\\s*%\\w+), %\\w+( = \"mps\\.pooling_max\".*) -> \\((tensor<[^>]*>), tensor<[^>]*>\\)\\s*$", line);
         if (two) line = [NSString stringWithFormat:@"%@%@ -> %@", two[1], two[2], two[3]];
+        // two results (top_k, sort): one node for each, both computing the operation; WEXRESULT says which one this is
+        NSArray *pair = match(@"^\\s*(%\\w+), (%\\w+) = \"mps\\.(\\w+)\"\\(([^)]*)\\)(.*) -> \\(tensor<([^>]*)>, tensor<([^>]*)>\\)\\s*$", line);
+        if (pair) {
+            for (int r = 0; r < 2; r++) {
+                Node node;
+                node.op = pair[3];
+                node.attrs = [NSString stringWithFormat:@"%@ WEXRESULT=%d", pair[5], r];
+                NSString *element = type(pair[6 + r], node.t.shape);
+                node.half = [element isEqual:@"f16"];
+                node.integer = [element hasPrefix:@"si"] || [element hasPrefix:@"ui"];
+                for (NSString *a in [pair[4] componentsSeparatedByString:@", "]) {
+                    auto found = value.find(a.UTF8String);
+                    if (found == value.end()) return [@"unknown value " stringByAppendingString:a];
+                    node.in.push_back(found->second);
+                }
+                value[[pair[1 + r] UTF8String]] = g.nodes.size();
+                g.nodes.push_back(node);
+            }
+            continue;
+        }
         NSArray *op = match(@"^\\s*(%\\w+) = \"mps\\.(\\w+)\"\\(([^)]*)\\)(.*) -> tensor<([^>]*)>\\s*$", line);
         if (!op) {
             if ([line containsString:@" = "] && [line containsString:@"%"]) return [@"cannot read: " stringByAppendingString:line];

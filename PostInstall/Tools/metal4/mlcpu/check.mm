@@ -136,6 +136,18 @@ static bool check(NSString *dir, NSString *name) {
         printf("our CPU runner (includes reading the package) %.1f ms\n", 1000 * best);
     }
     NSData *ours = gpu ? onGPU(package, raw, y.count * (half ? 2 : 4), &why) : runGraph(package, @{inName: raw}, &why)[outName];
+    if (ours && gpu && getenv("WEXML_STRESS")) {   // the same graph again and again: does the answer ever change?
+        int runs = atoi(getenv("WEXML_STRESS")), differ = 0;
+        for (int k = 0; k < runs; k++) {
+            NSString *w = nil;
+            NSData *again = onGPU(package, raw, y.count * (half ? 2 : 4), &w);
+            if (![again isEqualToData:ours]) {
+                if (!differ) { const float *a = (const float *)ours.bytes, *b = (const float *)again.bytes; for (NSUInteger q = 0; q < ours.length / 4 && !half; q++) if (a[q] != b[q]) { printf("  run %d, element %lu: %g first, %g now\n", k, (unsigned long)q, a[q], b[q]); break; } }
+                differ++;
+            }
+        }
+        printf("STRESS %s: %d of %d runs differ from the first\n", name.UTF8String, differ, runs);
+    }
     if (!ours && gpu && [why containsString:@"too large for the GPU runner"]) { printf("SKIP %s: %s (the driver runs it on the CPU)\n", name.UTF8String, why.UTF8String); return true; }
     if (!ours) { printf("FAIL %s reader: %s\n", name.UTF8String, why.UTF8String); return false; }
     bool whole = y.dataType == MLMultiArrayDataTypeInt32;

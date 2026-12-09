@@ -634,9 +634,13 @@ static NSString *graphParse(NSURL *package, Graph &g) {
                 size_t start = at.unsignedLongValue;
                 size_t size = varint(raw, weights.length, start);
                 varint(raw, weights.length, start);
-                if (!at || !(node.half || [element isEqual:@"f32"]) || size != (size_t)n * (node.half ? 2 : 4) || start + size > weights.length)
+                bool bytes8 = [element isEqual:@"ui8"] || [element isEqual:@"si8"];   // quantized weights: one byte each
+                if (!at || !(node.half || bytes8 || [element isEqual:@"f32"]) || size != (size_t)n * (bytes8 ? 1 : node.half ? 2 : 4) || start + size > weights.length)
                     return [@"cannot load weight " stringByAppendingString:buffer[1]];
-                load(raw + start, n, node.half, node.t.v);
+                if (bytes8) {
+                    node.t.v.resize(n);
+                    for (long k = 0; k < n; k++) node.t.v[k] = [element isEqual:@"ui8"] ? (float)raw[start + k] : (float)(int8_t)raw[start + k];
+                } else load(raw + start, n, node.half, node.t.v);
             } else if (!dense || !numbers(dense[1], n, element, node.t.v)) {
                 return [@"cannot read: " stringByAppendingString:line];
             }
@@ -645,6 +649,19 @@ static NSString *graphParse(NSURL *package, Graph &g) {
                 auto found = value.find(a.UTF8String);
                 if (found == value.end()) return [@"unknown value " stringByAppendingString:a];
                 node.in.push_back(found->second);
+            }
+            if ([node.op isEqual:@"dequantize"] && node.in.size() == 4) {
+                // (data - zero point) * scale + bias, with every operand a constant: worked out now, kept as a float constant
+                for (int k : node.in)
+                    if (![g.nodes[k].op isEqual:@"constant"]) return @"dequantize of a value that is not a constant";
+                const Tensor &d = g.nodes[node.in[0]].t, &sc = g.nodes[node.in[1]].t, &zp = g.nodes[node.in[2]].t, &bi = g.nodes[node.in[3]].t;
+                node.t.v.resize(n);
+                for (long k = 0; k < n; k++) {
+                    float r = (d.v[broadcast(k, node.t.shape, d.shape)] - zp.v[broadcast(k, node.t.shape, zp.shape)]) *
+                              sc.v[broadcast(k, node.t.shape, sc.shape)] + bi.v[broadcast(k, node.t.shape, bi.shape)];
+                    node.t.v[k] = node.half ? (float)(_Float16)r : r;
+                }
+                node.op = @"constant"; node.in.clear();
             }
         }
         value[[op[1] UTF8String]] = g.nodes.size();

@@ -1029,7 +1029,7 @@ static int mlRun(NSString *dir, NSString *name, int layout) {
 static int mlCase(void) {
     const char *dir = getenv("WEXML_DIR"); if (!dir) return -3;
     int bad = 0, layouts = getenv("WEXML_CPU") ? 2 : 3;
-    for (NSString *name in @[@"mlp", @"half", @"mix", @"conv", @"math", @"math2", @"act", @"cmp", @"reduce", @"pool", @"edge", @"edgehalf", @"shapes", @"deconv", @"tokens"])
+    for (NSString *name in @[@"mlp", @"half", @"mix", @"conv", @"math", @"math2", @"act", @"cmp", @"reduce", @"pool", @"edge", @"edgehalf", @"shapes", @"deconv", @"tokens", @"quant", @"quanth"])
         for (int layout = 0; layout < layouts; layout++) {
             int r = mlRun(@(dir), name, layout);
             if (r == -2) return -2;

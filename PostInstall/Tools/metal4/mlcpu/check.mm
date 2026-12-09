@@ -123,7 +123,7 @@ static bool check(NSString *dir, NSString *name) {
         float off = fabsf(got - want) / MAX(1, fabsf(want));
         worst = MAX(worst, off);
         largest = MAX(largest, fabsf(want));
-        bad += !(off <= (half ? 1e-2 : 1e-4));
+        if (!(off <= (half ? 1e-2 : 1e-4)) && bad++ < 3) printf("  element %ld: Core ML %g, ours %g\n", i, want, got);
     }
     printf("%s %s: %d/%ld wrong, worst error %g, largest value %g\n", bad ? "FAIL" : "PASS", name.UTF8String, bad, y.count,
            worst, largest);

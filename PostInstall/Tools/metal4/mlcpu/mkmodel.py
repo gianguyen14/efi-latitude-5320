@@ -298,11 +298,39 @@ def big(k):  # one large product, for timing: rows x inner x cols = k * 200 * 20
     return m, (200 * k,)
 
 
+UINT8, INT8 = 31, 21
+
+
+def quantized(m, dtype, shape, data, scale, zero, axis, name):  # weights kept as 8-bit numbers, widened to float when the model runs
+    # constexpr operations take their parameters as attributes, not inputs
+    def attribute(key, dt, sh, tensor):
+        return s(5, s(1, key) + s(2, s(2, kind(dt, sh)) + s(3, s(1, tensor))))
+    n = 1
+    for d in shape:
+        n *= d
+    q = attribute("quantized_data", dtype, shape, s(7, s(1, bytes(data(k) % 256 for k in range(n)))))
+    z = attribute("zero_point", dtype, (len(zero),) if len(zero) > 1 else (), s(7, s(1, bytes(zero))))
+    f = (lambda v: s(7, s(1, struct.pack("<%de" % len(v), *v)))) if m.dtype == F16 else (lambda v: s(1, s(1, struct.pack("<%df" % len(v), *v))))
+    c = attribute("scale", m.dtype, (len(scale),) if len(scale) > 1 else (), f(scale))
+    a = attribute("axis", I32, (), s(2, s(1, num(axis))))
+    m.ops.append(s(1, "constexpr_affine_dequantize") + q + z + c + a + s(3, named(name, m.dtype, shape)))
+    return name
+
+
+def quant(dtype):  # unsigned and signed 8-bit weights, one scale or one per row / column
+    m = Model(dtype, (8, 16))
+    w1 = quantized(m, UINT8, (16, 200), lambda k: (k * 37) % 251, [0.01], [128], 0, "w1")
+    h = m.op("relu", (8, 200), x=m.matmul("x", w1, (8, 200)))
+    w2 = quantized(m, UINT8, (200, 10), lambda k: (k * 13) % 241, [0.02 + 0.001 * j for j in range(10)], [100 + j for j in range(10)], 1, "w2")
+    m.op("softmax", (8, 10), "out", x=m.matmul(h, w2, (8, 10)), axis=m.number(-1))
+    return m, (8, 10)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 2:
         model, out = big(int(sys.argv[2]))
         model.write(sys.argv[1] + "/big.mlpackage", out)
         sys.exit()
     for name, (model, *out) in (("mlp", mlp(F32)), ("half", mlp(F16)), ("mix", mix()), ("conv", conv()), ("math", math()), ("math2", math2()), ("act", act()), ("cmp", cmp()),
-                               ("reduce", reduce()), ("pool", pool()), ("edge", edge(F32)), ("edgehalf", edge(F16)), ("unknown", unknown()), ("shapes", shapes()), ("deconv", deconv()), ("tokens", tokens())):
+                               ("reduce", reduce()), ("pool", pool()), ("edge", edge(F32)), ("edgehalf", edge(F16)), ("unknown", unknown()), ("shapes", shapes()), ("deconv", deconv()), ("tokens", tokens()), ("quant", quant(F32)), ("quanth", quant(F16))):
         model.write("%s/%s.mlpackage" % (sys.argv[1], name), *out)

@@ -7,9 +7,9 @@ cases="mlp half mix conv math math2 act cmp reduce pool edge edgehalf shapes dec
 python3 -I "$here/mkmodel.py" "$tmp" || exit 1
 py=${COREMLPY:-python3}
 if "$py" -c "import coremltools, numpy" 2>/dev/null; then   # int8/int4 weights and the operations mkmodel.py cannot write need coremltools
-    for script in mkquant mkops; do cases="$cases $("$py" "$here/$script.py" "$tmp" 2>/dev/null | tail -1)"; done
+    for script in mkquant mkops mkops2 mkops3; do cases="$cases $("$py" "$here/$script.py" "$tmp" 2>/dev/null | tail -1)"; done
 fi
-clang++ -std=c++17 -O2 -fobjc-arc "$here/check.mm" -framework Foundation -framework CoreML -framework Metal -o "$tmp/check" || exit 1
+clang++ -std=c++17 -O2 -fobjc-arc ${CHECKFLAGS:-} "$here/check.mm" -framework Foundation -framework CoreML -framework Metal -o "$tmp/check" || exit 1
 for n in $cases; do
     xcrun metal-package-builder "$tmp/$n.mlpackage" -o "$tmp/$n.mtlpackage" >/dev/null || exit 1
 done

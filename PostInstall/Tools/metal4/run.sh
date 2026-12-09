@@ -15,7 +15,7 @@ python3 -I "$here/mlcpu/mkmodel.py" "$out" && export WEXML_DIR="$out"
 py=${COREMLPY:-python3}   # more models, when coremltools can be imported: int8/int4 weights, operations mkmodel.py cannot write
 if "$py" -c "import coremltools, numpy" 2>/dev/null; then
     extra=""
-    for script in mkquant mkops; do extra="$extra $("$py" "$here/mlcpu/$script.py" "$out" 2>/dev/null | tail -1)"; done
+    for script in mkquant mkops mkops2 mkops3; do extra="$extra $("$py" "$here/mlcpu/$script.py" "$out" 2>/dev/null | tail -1)"; done
     export WEXML_EXTRA="$extra"
 fi
 # classifiers that macOS carries, when they are there: models nobody wrote for this test

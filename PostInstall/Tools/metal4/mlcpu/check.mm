@@ -107,6 +107,7 @@ static bool check(NSString *dir, NSString *name) {
     NSString *why = nil;
     NSURL *package = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/%@.mtlpackage", dir, name]];
     NSData *ours = gpu ? onGPU(package, raw, y.count * (half ? 2 : 4), &why) : runGraph(package, @{inName: raw}, &why)[outName];
+    if (!ours && gpu && [why containsString:@"too large for the GPU runner"]) { printf("SKIP %s: %s (the driver runs it on the CPU)\n", name.UTF8String, why.UTF8String); return true; }
     if (!ours) { printf("FAIL %s reader: %s\n", name.UTF8String, why.UTF8String); return false; }
     bool whole = y.dataType == MLMultiArrayDataTypeInt32;
     if ((long)ours.length != y.count * (half ? 2 : 4)) { printf("FAIL %s: result size\n", name.UTF8String); return false; }

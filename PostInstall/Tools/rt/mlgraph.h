@@ -185,10 +185,11 @@ static bool viewOf(NSString *op, NSString *attrs, const std::vector<long> &in, c
     long free_begin = whole(attrs, @"begin_mask"), free_end = whole(attrs, @"end_mask"), shrink = whole(attrs, @"shrink_axis_mask");
     if (whole(attrs, @"ellipsis_mask") || whole(attrs, @"new_axis_mask") || (long)args[1]->v.size() != rank) return false;
     for (long d = 0; d < rank; d++) {
-        long step = (long)args[3]->v[d], begin = (long)args[1]->v[d], end = (long)args[2]->v[d];
+        long step = (long)args[3]->v[args[3]->v.size() == 1 ? 0 : d], begin = (long)args[1]->v[d], end = (long)args[2]->v[d];
         if (step < 1) return false;
         if (begin < 0) begin += in[d];
-        if (end < 0) end += in[d];
+        if ([attrs containsString:@"end_is_size"]) end = end < 0 ? in[d] : end + begin;   // the end operand is a size, -1: to the end
+        else if (end < 0) end += in[d];
         if (free_begin >> d & 1) begin = 0;
         if (free_end >> d & 1) end = in[d];
         begin = std::min(std::max(begin, 0L), in[d]);
@@ -211,7 +212,7 @@ static long viewIndex(long i, const View &v) {
 // element-wise operations; the order is the GPU kernel's numbering, from 1
 static NSArray *unaryOps() { return @[@"relu", @"sigmoid", @"tanh", @"absolute", @"square_root", @"logarithm", @"exponent", @"square", @"gelu", @"swish",
     @"sin", @"cos", @"tan", @"asin", @"acos", @"atan", @"sinh", @"cosh", @"asinh", @"atanh", @"ceil", @"floor", @"sign",
-    @"reciprocal_square_root", @"reciprocal", @"erf", @"exponent_base_2", @"relu6", @"softplus", @"softsign", @"round"]; }
+    @"reciprocal_square_root", @"reciprocal", @"erf", @"exponent_base_2", @"relu6", @"softplus", @"softsign", @"round", @"not"]; }
 static NSArray *binaryOps() { return @[@"add", @"subtract", @"multiply", @"divide", @"maximum", @"minimum", @"leaky_relu", @"floor_divide",
     @"elu", @"greater_equal", @"greater", @"less", @"less_equal", @"equal", @"not_equal", @"and", @"or", @"power", @"modulo"]; }
 
@@ -247,6 +248,7 @@ static float unary(long kind, float x) {
         case 28: return x > 20 ? x : std::log1p(std::exp(x));
         case 29: return x / (1 + std::fabs(x));
         case 30: return std::nearbyint(x);   // halves go to the even neighbour
+        case 31: return x == 0;
         default: return x / (1 + std::exp(-x));
     }
 }
@@ -355,7 +357,7 @@ static bool apply(NSString *op, NSString *attrs, const std::vector<const Tensor 
                     best = k;
             out[i] = best;
         }
-    } else if (args == 2 && [op isEqual:@"conv_2d_data_gradient"] && [attrs containsString:@"data_layout = #mps.tensor_data_layout<NCHW>"] &&
+    } else if (args >= 2 && [op isEqual:@"conv_2d_data_gradient"] && [attrs containsString:@"data_layout = #mps.tensor_data_layout<NCHW>"] &&
                [attrs containsString:@"weights_layout = #mps.tensor_data_layout<HWIO>"] && o.shape.size() == 4) {
         // transposed convolution; HWIO is that of the forward convolution: I counts the result's channels here
         const Tensor &x = *in[0], &w = *in[1];
@@ -484,6 +486,180 @@ static bool apply(NSString *op, NSString *attrs, const std::vector<const Tensor 
                 });
                 for (long k = 0; k < keep; k++) out[(r * keep + k) * inner + c] = indices ? (float)order[k] : lane[order[k] * inner];
             }
+    } else if (args == 3 && [op isEqual:@"band_part"]) {   // x, lower, upper: keep the band of the last two dimensions
+        const Tensor &x = *in[0];
+        long rank = x.shape.size(), lower = (long)in[1]->v[0], upper = (long)in[2]->v[0];
+        if (rank < 2 || (long)x.v.size() != n) return false;
+        long rows = x.shape[rank - 2], cols = x.shape[rank - 1];
+        for (long i = 0; i < n; i++) {
+            long r = i / cols % rows, c = i % cols;
+            out[i] = (lower < 0 || r - c <= lower) && (upper < 0 || c - r <= upper) ? x.v[i] : 0;
+        }
+    } else if (args == 3 && [op isEqual:@"gather_along_axis"]) {   // x, indices, axis: result[i] = x[i with its axis coordinate replaced]
+        const Tensor &x = *in[0], &ix = *in[1];
+        long rank = x.shape.size(), axis = (long)in[2]->v[0];
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank || (long)ix.shape.size() != rank) return false;
+        std::vector<long> stride(rank, 1);
+        for (long d = rank - 2; d >= 0; d--) stride[d] = stride[d + 1] * x.shape[d + 1];
+        for (long i = 0; i < n; i++) {
+            long rest = i, at = 0;
+            for (long d = rank - 1; d >= 0; d--) {
+                long c = rest % ix.shape[d];
+                rest /= ix.shape[d];
+                if (d == axis) { c = (long)ix.v[i]; if (c < 0) c += x.shape[d]; }
+                if (c < 0 || c >= x.shape[d]) { at = -1; break; }
+                at += c * stride[d];
+            }
+            out[i] = at < 0 ? 0 : x.v[at];
+        }
+    } else if ((args == 4 && [op isEqual:@"scatter"]) || (args == 3 && [op isEqual:@"scatter_nd"])) {   // data, updates, indices [, axis]
+        const Tensor &data = *in[0], &up = *in[1], &ix = *in[2];
+        NSArray *m = match(@"scatter_mode<(\\w+)>", attrs);
+        NSString *mode = m ? m[1] : @"set";
+        long rank = data.shape.size();
+        if ((long)data.v.size() != n) return false;
+        o.v = data.v;
+        std::vector<long> stride(rank, 1);
+        for (long d = rank - 2; d >= 0; d--) stride[d] = stride[d + 1] * data.shape[d + 1];
+        auto combine = [&](float &dst, float v) {
+            if ([mode isEqual:@"add"]) dst += v; else if ([mode isEqual:@"subtract"]) dst -= v;
+            else if ([mode isEqual:@"multiply"]) dst *= v; else if ([mode isEqual:@"min"]) dst = std::min(dst, v);
+            else if ([mode isEqual:@"max"]) dst = std::max(dst, v); else dst = v;
+        };
+        if ([op isEqual:@"scatter"]) {   // indices along one axis; updates have the data's shape with that axis replaced
+            long axis = (long)in[3]->v[0];
+            if (axis < 0) axis += rank;
+            if (axis < 0 || axis >= rank || ix.v.size() != (size_t)up.shape[axis]) return false;
+            for (long i = 0; i < (long)up.v.size(); i++) {
+                long rest = i, at = 0;
+                for (long d = rank - 1; d >= 0; d--) {
+                    long c = rest % up.shape[d];
+                    rest /= up.shape[d];
+                    if (d == axis) { c = (long)ix.v[c]; if (c < 0) c += data.shape[d]; }
+                    if (c < 0 || c >= data.shape[d]) { at = -1; break; }
+                    at += c * stride[d];
+                }
+                if (at >= 0) combine(out[at], up.v[i]);
+            }
+        } else {   // scatter_nd: indices [..., k] address the first k dimensions
+            long k = ix.shape.back(), inner = 1, rows = ix.v.size() / k;
+            for (long d = k; d < rank; d++) inner *= data.shape[d];
+            if (k < 1 || k > rank || (long)up.v.size() != rows * inner) return false;
+            for (long r = 0; r < rows; r++) {
+                long at = 0;
+                for (long d = 0; d < k; d++) {
+                    long c = (long)ix.v[r * k + d];
+                    if (c < 0) c += data.shape[d];
+                    if (c < 0 || c >= data.shape[d]) { at = -1; break; }
+                    at += c * stride[d];
+                }
+                if (at >= 0) for (long j = 0; j < inner; j++) combine(out[at + j], up.v[r * inner + j]);
+            }
+        }
+    } else if (args == 2 && [op isEqual:@"stencil"] && in[0]->shape.size() == 4 && in[1]->shape.size() == 4 &&
+               [attrs containsString:@"reductionMode = #mps.reduction_mode<sum>"] && [attrs containsString:@"stencil_padding_mode<zero>"]) {
+        // x, window weights: out = sum of window * x over a window around each element, zero outside (local response normalisation)
+        const Tensor &x = *in[0], &w = *in[1];
+        std::vector<float> stride = attr(attrs, @"strides", 4), dil = attr(attrs, @"dilation_rates", 4), pad = attr(attrs, @"explicit_padding", 8);
+        bool same = [attrs containsString:@"<TF_SAME>"], valid = [attrs containsString:@"<TF_VALID>"];
+        if (stride.empty() || dil.empty() || !(same || valid || !pad.empty())) return false;
+        long before[4] = {0, 0, 0, 0};
+        for (int d = 0; d < 4; d++) {
+            long total = std::max((o.shape[d] - 1) * (long)stride[d] + (w.shape[d] - 1) * (long)dil[d] + 1 - x.shape[d], 0L);
+            before[d] = same ? total / 2 : valid ? 0 : (long)pad[2 * d];
+        }
+        for (long i = 0; i < n; i++) {
+            long rest = i, pos[4];
+            for (int d = 3; d >= 0; d--) { pos[d] = rest % o.shape[d]; rest /= o.shape[d]; }
+            float sum = 0;
+            for (long a = 0; a < w.shape[0]; a++) for (long b = 0; b < w.shape[1]; b++)
+                for (long c = 0; c < w.shape[2]; c++) for (long e = 0; e < w.shape[3]; e++) {
+                    long p[4] = {a, b, c, e}, at = 0;
+                    bool inside = true;
+                    for (int d = 0; d < 4; d++) {
+                        long q = pos[d] * (long)stride[d] - before[d] + p[d] * (long)dil[d];
+                        inside = inside && q >= 0 && q < x.shape[d];
+                        at = at * x.shape[d] + q;
+                    }
+                    if (inside) sum += w.v[((a * w.shape[1] + b) * w.shape[2] + c) * w.shape[3] + e] * x.v[at];
+                }
+            out[i] = sum;
+        }
+    } else if (([op isEqual:@"lstm"] && args == 4) || ([op isEqual:@"gru"] && args == 3) || ([op isEqual:@"singlegate_rnn"] && args == 3)) {
+        // x already holds the input's share of every gate [T, B, gates * H] (the weights and the bias were applied before);
+        // then the recurrent weights [gates * H, H] and the initial state(s) [B, H]. Gates in the order the layout names.
+        const Tensor &x = *in[0], &w = *in[1];
+        bool lstm = [op isEqual:@"lstm"], gru = [op isEqual:@"gru"];
+        long gates = lstm ? 4 : gru ? 3 : 1;
+        if (x.shape.size() != 3 || w.shape.size() != 2 || in[2]->shape.size() != 2) return false;
+        long T = x.shape[0], B = x.shape[1], H = w.shape[1];
+        if (x.shape[2] != gates * H || w.shape[0] != gates * H || in[2]->v.size() != (size_t)(B * H) || (lstm && in[3]->v.size() != (size_t)(B * H))) return false;
+        auto has = [&](NSString *text) { return [attrs containsString:text]; };
+        if (lstm && !(has(@"gate_layout = #mps.lstm_gate_layout<IFOZ>") && has(@"cell_activation = #mps.rnn_activation<tanh>") &&
+                      has(@"zgate_activation = #mps.rnn_activation<tanh>") && has(@"igate_activation = #mps.rnn_activation<sigmoid>") &&
+                      has(@"fgate_activation = #mps.rnn_activation<sigmoid>") && has(@"ogate_activation = #mps.rnn_activation<sigmoid>") &&
+                      has(@"array<i32: 1, 1, 1, 1, 0, 0, 0>"))) return false;
+        if (gru && !(has(@"gate_layout = #mps.gru_gate_layout<ROZ>") && has(@"ogate_activation = #mps.rnn_activation<tanh>") &&
+                     has(@"rgate_activation = #mps.rnn_activation<sigmoid>") && has(@"zgate_activation = #mps.rnn_activation<sigmoid>"))) return false;
+        if (!lstm && !gru && !has(@"activation = #mps.rnn_activation<tanh>")) return false;
+        if (has(@"reverse") || (long)o.v.size() != T * B * H) return false;
+        bool cells = lstm && has(@"WEXRESULT=1");   // the second result of an lstm: the cell state after every step
+        std::vector<float> h = in[2]->v, c = lstm ? in[3]->v : std::vector<float>(), gate(gates * H);
+        auto sig = [](float v) { return 1 / (1 + std::exp(-v)); };
+        for (long t = 0; t < T; t++)
+            for (long b = 0; b < B; b++) {
+                const float *xin = x.v.data() + (t * B + b) * gates * H;
+                float *prev = h.data() + b * H;
+                for (long k = 0; k < gates * H; k++) {
+                    float sum = xin[k];
+                    for (long j = 0; j < H; j++) sum += w.v[k * H + j] * prev[j];
+                    gate[k] = sum;
+                }
+                std::vector<float> now(H);
+                for (long j = 0; j < H; j++) {
+                    if (lstm) {   // I F O Z
+                        float i = sig(gate[j]), f = sig(gate[H + j]), og = sig(gate[2 * H + j]), z = std::tanh(gate[3 * H + j]);
+                        c[b * H + j] = f * c[b * H + j] + i * z;
+                        now[j] = og * std::tanh(c[b * H + j]);
+                    } else if (gru) {   // R O Z: the candidate takes the recurrent weights over the reset previous state
+                        float r = sig(gate[j]), z = sig(gate[2 * H + j]), recurrent = 0;
+                        for (long m = 0; m < H; m++) recurrent += w.v[(H + j) * H + m] * prev[m];
+                        now[j] = (1 - z) * std::tanh(xin[H + j] + r * recurrent) + z * prev[j];
+                    } else now[j] = std::tanh(gate[j]);
+                }
+                for (long j = 0; j < H; j++) {
+                    prev[j] = now[j];
+                    out[(t * B + b) * H + j] = cells ? c[b * H + j] : now[j];
+                }
+            }
+    } else if (args == 2 && [op isEqual:@"conv_3d"] && [attrs containsString:@"data_layout = #mps.tensor_data_layout<NCDHW>"] &&
+               [attrs containsString:@"weights_layout = #mps.tensor_data_layout<DHWIO>"] && in[0]->shape.size() == 5 && in[1]->shape.size() == 5 && o.shape.size() == 5) {
+        const Tensor &x = *in[0], &w = *in[1];
+        std::vector<float> stride = attr(attrs, @"strides", 5), dil = attr(attrs, @"dilation_rates", 5), pad = attr(attrs, @"explicit_padding", 10), groups = attr(attrs, @"groups", 1);
+        bool same = [attrs containsString:@"<TF_SAME>"], valid = [attrs containsString:@"<TF_VALID>"];
+        if (stride.empty() || dil.empty() || groups.empty() || !(same || valid || !pad.empty())) return false;
+        long g = groups[0], ci = w.shape[3], co = w.shape[4], perGroup = co / g, before[3];
+        long K[3] = {w.shape[0], w.shape[1], w.shape[2]};
+        for (int d = 0; d < 3; d++) {
+            long total = std::max((o.shape[2 + d] - 1) * (long)stride[2 + d] + (K[d] - 1) * (long)dil[2 + d] + 1 - x.shape[2 + d], 0L);
+            before[d] = same ? total / 2 : valid ? 0 : (long)pad[4 + 2 * d];
+        }
+        long D = x.shape[2], H = x.shape[3], W = x.shape[4], i = 0;
+        for (long b = 0; b < o.shape[0]; b++) for (long c = 0; c < co; c++)
+            for (long a = 0; a < o.shape[2]; a++) for (long r = 0; r < o.shape[3]; r++) for (long q = 0; q < o.shape[4]; q++, i++) {
+                float sum = 0;
+                for (long k = 0; k < ci; k++) {
+                    const float *vol = x.v.data() + (b * x.shape[1] + (c / perGroup) * ci + k) * D * H * W;
+                    for (long u = 0; u < K[0]; u++) for (long v = 0; v < K[1]; v++) for (long t = 0; t < K[2]; t++) {
+                        long z = a * (long)stride[2] - before[0] + u * (long)dil[2], y = r * (long)stride[3] - before[1] + v * (long)dil[3],
+                             e = q * (long)stride[4] - before[2] + t * (long)dil[4];
+                        if (z >= 0 && z < D && y >= 0 && y < H && e >= 0 && e < W)
+                            sum += vol[(z * H + y) * W + e] * w.v[(((u * K[1] + v) * K[2] + t) * ci + k) * co + c];
+                    }
+                }
+                out[i] = sum;
+            }
     } else if (args == 2 && ([op isEqual:@"reduction_mean"] || [op isEqual:@"reduction_sum"] || [op isEqual:@"reduction_max"] || [op isEqual:@"reduction_min"] ||
                          [op isEqual:@"reduction_prod"] || [op isEqual:@"reduction_logsumexp"])) {
         std::vector<bool> gone;
@@ -585,7 +761,7 @@ static bool apply(NSString *op, NSString *attrs, const std::vector<const Tensor 
                         }
                     out[i] = top ? sum : sum / (float)(p.zeros ? p.kh * p.kw : std::max(seen, 1L));
                 }
-    } else if (args == 2 && [op isEqual:@"reshape"]) {
+    } else if (args >= 1 && [op isEqual:@"reshape"]) {
         if ((long)in[0]->v.size() != n) return false;
         o.v = in[0]->v;
     } else if (args == 2 && [op isEqual:@"softmax"]) {
@@ -701,6 +877,146 @@ struct Graph {
     std::vector<Node> nodes;     // in the order they run
     std::vector<std::pair<std::string, int>> inputs, outputs;
 };
+
+
+using wexml::attr; using wexml::whole; using wexml::Tensor;
+
+// Graph building blocks for the rewrites below
+static int addConstant(Graph &g, const std::vector<long> &shape, const std::vector<float> &v, bool integer) {
+    Node c;
+    c.op = @"constant"; c.attrs = @"";
+    c.t.shape = shape; c.t.v = v; c.integer = integer;
+    g.nodes.push_back(c);
+    return (int)g.nodes.size() - 1;
+}
+static int addNode(Graph &g, NSString *op, NSString *attrs, const std::vector<int> &in, const std::vector<long> &shape, bool half) {
+    Node n;
+    n.op = op; n.attrs = attrs; n.in = in; n.t.shape = shape; n.half = half;
+    g.nodes.push_back(n);
+    return (int)g.nodes.size() - 1;
+}
+static NSString *replaceAll(NSString *text, NSString *pattern, NSString *with) {
+    return [text stringByReplacingOccurrencesOfString:pattern withString:with options:NSRegularExpressionSearch range:NSMakeRange(0, text.length)];
+}
+// TensorFlow's SAME padding written out as explicit padding (the result shape is known, so the amount before is all anyone reads)
+static NSString *sameToExplicit(NSString *attrs, const std::vector<long> &in, const std::vector<long> &window, const std::vector<long> &out) {
+    std::vector<float> stride = attr(attrs, @"strides", 4), dil = attr(attrs, @"dilation_rates", 4);
+    if (stride.empty() || dil.empty()) return nil;
+    long before[2], after[2];
+    for (int d = 0; d < 2; d++) {
+        long total = std::max((out[2 + d] - 1) * (long)stride[2 + d] + (window[d] - 1) * (long)dil[2 + d] + 1 - in[2 + d], 0L);
+        before[d] = total / 2; after[d] = total - before[d];
+    }
+    NSString *text = [attrs stringByReplacingOccurrencesOfString:@"<TF_SAME>" withString:@"<EXPLICIT>"];
+    NSString *pads = [NSString stringWithFormat:@"explicit_padding = dense<[0, 0, 0, 0, %ld, %ld, %ld, %ld]> : tensor<8xui64>", before[0], after[0], before[1], after[1]];
+    return replaceAll(text, @"explicit_padding = dense<.*?> : tensor<[0-9x]+xui64>", pads);
+}
+
+// Rewrites an operation into what the runners know. May add nodes before it (they come first in g.nodes); nil, or why not.
+static NSString *graphNormalize(Graph &g, Node &node) {
+    NSString *op = node.op;
+    const std::vector<int> in = node.in;
+    if ([op isEqual:@"depthwise_conv_3d"] && in.size() == 2 && g.nodes[in[0]].t.shape.size() == 4 && g.nodes[in[1]].t.shape.size() == 4 &&
+        [g.nodes[in[1]].op isEqual:@"constant"] && whole(node.attrs, @"channelAxis") == 0) {
+        // a depthwise convolution over height and width, each channel with its own window: a grouped convolution
+        const std::vector<long> x = g.nodes[in[0]].t.shape, w = g.nodes[in[1]].t.shape;
+        std::vector<float> stride = attr(node.attrs, @"strides", 3), dil = attr(node.attrs, @"dilation_rates", 3), pad = attr(node.attrs, @"explicit_padding", 6);
+        if (w[0] != 1 || w[1] != x[1] || stride.empty() || dil.empty() || pad.empty() || ![node.attrs containsString:@"channelAxis = -3"]) return @"depthwise convolution";
+        long C = w[1], kh = w[2], kw = w[3];
+        std::vector<float> v(C * kh * kw);
+        for (long c = 0; c < C; c++) for (long u = 0; u < kh; u++) for (long t = 0; t < kw; t++) v[(u * kw + t) * C + c] = g.nodes[in[1]].t.v[(c * kh + u) * kw + t];
+        int weights = addConstant(g, {kh, kw, 1, C}, v, false);
+        NSString *style = [node.attrs containsString:@"<TF_SAME>"] ? @"TF_SAME" : [node.attrs containsString:@"<TF_VALID>"] ? @"TF_VALID" : @"EXPLICIT";
+        node.attrs = [NSString stringWithFormat:@"data_layout = #mps.tensor_data_layout<NCHW>, dilation_rates = dense<[1, 1, %ld, %ld]> : tensor<4xui64>, "
+            "explicit_padding = dense<[0, 0, 0, 0, %ld, %ld, %ld, %ld]> : tensor<8xui64>, groups = %ld : ui64, padding_style = #mps.padding_style<%@>, "
+            "strides = dense<[1, 1, %ld, %ld]> : tensor<4xui64>, weights_layout = #mps.tensor_data_layout<HWIO>", (long)dil[1], (long)dil[2],
+            (long)pad[2], (long)pad[3], (long)pad[4], (long)pad[5], C, style, (long)stride[1], (long)stride[2]];
+        node.op = @"conv_2d"; node.in = {in[0], weights};
+        return graphNormalize(g, node);
+    }
+    if ([op isEqual:@"conv_2d"] && in.size() == 2 && g.nodes[in[0]].t.shape.size() == 4 && g.nodes[in[1]].t.shape.size() == 4) {
+        if ([node.attrs containsString:@"weights_layout = #mps.tensor_data_layout<OIHW>"] && [g.nodes[in[1]].op isEqual:@"constant"]) {
+            const Tensor &w = g.nodes[in[1]].t;
+            long co = w.shape[0], ci = w.shape[1], kh = w.shape[2], kw = w.shape[3];
+            std::vector<float> v(w.v.size());
+            for (long c = 0; c < co; c++) for (long k = 0; k < ci; k++) for (long u = 0; u < kh; u++) for (long t = 0; t < kw; t++)
+                v[((u * kw + t) * ci + k) * co + c] = w.v[((c * ci + k) * kh + u) * kw + t];
+            node.in[1] = addConstant(g, {kh, kw, ci, co}, v, false);
+            node.attrs = [node.attrs stringByReplacingOccurrencesOfString:@"weights_layout = #mps.tensor_data_layout<OIHW>"
+                                                              withString:@"weights_layout = #mps.tensor_data_layout<HWIO>"];
+        }
+        const std::vector<long> w = g.nodes[node.in[1]].t.shape;
+        if ([node.attrs containsString:@"<TF_SAME>"] && [node.attrs containsString:@"weights_layout = #mps.tensor_data_layout<HWIO>"]) {
+            NSString *t = sameToExplicit(node.attrs, g.nodes[in[0]].t.shape, {w[0], w[1]}, node.t.shape);
+            if (!t) return @"conv padding";
+            node.attrs = t;
+        }
+    }
+    if ([op hasPrefix:@"pooling_"] && in.size() == 1) {
+        std::vector<long> inShape = g.nodes[in[0]].t.shape;
+        if (inShape.size() == 3 && node.t.shape.size() == 3) {   // a window of 4 numbers on 3 dimensions: the height is the one that is left out
+            std::vector<long> in4 = {inShape[0], inShape[1], 1, inShape[2]}, out4 = {node.t.shape[0], node.t.shape[1], 1, node.t.shape[2]};
+            int flat = addNode(g, @"reshape", @"", {in[0]}, in4, node.half);
+            Node pool = node;
+            pool.in = {flat}; pool.t.shape = out4;
+            NSString *why = graphNormalize(g, pool);
+            if (why) return why;
+            int made = addNode(g, pool.op, pool.attrs, pool.in, out4, node.half);
+            node.op = @"reshape"; node.attrs = @""; node.in = {made};
+            return nil;
+        }
+        if (inShape.size() == 4 && [node.attrs containsString:@"<TF_SAME>"]) {
+            std::vector<float> window = attr(node.attrs, @"window_sizes", 4);
+            if (window.empty()) return @"pooling window";
+            NSString *t = sameToExplicit(node.attrs, inShape, {(long)window[2], (long)window[3]}, node.t.shape);
+            if (!t) return @"pooling padding";
+            node.attrs = t;
+        }
+    }
+    if (([op isEqual:@"depth_to_space_2d"] || [op isEqual:@"space_to_depth_2d"]) && in.size() == 4 && g.nodes[in[0]].t.shape.size() == 4) {
+        for (int k = 1; k < 4; k++)   // the width, height and channel axes of an NCHW tensor
+            if (g.nodes[in[k]].t.v.empty() || (long)g.nodes[in[k]].t.v[0] != -k) return @"depth/space axes";
+        long b = whole(node.attrs, @"block_size");
+        const std::vector<long> x = g.nodes[in[0]].t.shape;
+        bool pixel = [node.attrs containsString:@"pixel_shuffle"], back = [op isEqual:@"space_to_depth_2d"];
+        if (b < 1) return @"block size";
+        long N = x[0], C = back ? x[1] : x[1] / (b * b), H = back ? x[2] / b : x[2], W = back ? x[3] / b : x[3];
+        std::vector<long> from, to;
+        std::vector<float> perm;
+        if (!back && !pixel) { from = {N, b, b, C, H, W}; perm = {0, 3, 4, 1, 5, 2}; }
+        else if (!back) { from = {N, C, b, b, H, W}; perm = {0, 1, 4, 2, 5, 3}; }
+        else { from = {N, C, H, b, W, b}; perm = {0, 3, 5, 1, 2, 4}; }
+        for (float p : perm) to.push_back(from[(long)p]);
+        int a = addNode(g, @"reshape", @"", {in[0]}, from, node.half);
+        int pc = addConstant(g, {6}, perm, true);
+        int m = addNode(g, @"permute", @"", {a, pc}, to, node.half);
+        node.op = @"reshape"; node.attrs = @""; node.in = {m};
+        return nil;
+    }
+    if ([op isEqual:@"crop"] && in.size() == 4 && g.nodes[in[0]].t.shape.size() >= 1) {   // x, axis, before, after
+        const std::vector<long> x = g.nodes[in[0]].t.shape;
+        long axis = (long)g.nodes[in[1]].t.v[0], rank = x.size();
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank) return @"crop axis";
+        long before = (long)g.nodes[in[2]].t.v[0], after = (long)g.nodes[in[3]].t.v[0];
+        int size = addConstant(g, {}, {(float)(x[axis] - before - after)}, true);
+        node.op = @"slice"; node.in = {in[0], in[1], in[2], size};
+        return nil;
+    }
+    if ([op isEqual:@"softplus_parametric"] && in.size() == 4) {   // alpha * softplus(beta * x), alpha and beta per channel
+        const std::vector<long> x = g.nodes[in[0]].t.shape;
+        long axis = (long)g.nodes[in[3]].t.v[0], rank = x.size();
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank || (long)g.nodes[in[1]].t.v.size() != x[axis] || (long)g.nodes[in[2]].t.v.size() != x[axis]) return @"softplus_parametric";
+        std::vector<long> shape(rank, 1);
+        shape[axis] = x[axis];
+        int alpha = addConstant(g, shape, g.nodes[in[1]].t.v, false), beta = addConstant(g, shape, g.nodes[in[2]].t.v, false);
+        int scaled = addNode(g, @"multiply", @"", {in[0], beta}, x, node.half);
+        int soft = addNode(g, @"softplus", @"", {scaled}, x, node.half);
+        node.op = @"multiply"; node.attrs = @""; node.in = {soft, alpha};
+    }
+    return nil;
+}
 
 // nil on success, else why the package cannot be read
 static NSString *graphParse(NSURL *package, Graph &g) {
@@ -824,6 +1140,10 @@ static NSString *graphParse(NSURL *package, Graph &g) {
                 }
                 node.op = @"constant"; node.in.clear();
             }
+        }
+        if (![node.op isEqual:@"constant"] && ![node.op isEqual:@"argument"]) {
+            NSString *why = graphNormalize(g, node);
+            if (why) return [@"cannot read: " stringByAppendingString:why];
         }
         value[[op[1] UTF8String]] = g.nodes.size();
         g.nodes.push_back(node);

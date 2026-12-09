@@ -64,6 +64,7 @@ kernel void wexml_element(constant Element &p [[buffer(0)]], const device float 
         case 48: x = x > 20 ? x : log(1 + exp(x)); break;
         case 49: x = x / (1 + fabs(x)); break;
         case 50: x = rint(x); break;
+        case 51: x = x == 0 ? 1 : 0; break;
         case 60: x = x > 0 ? x : y * (exp(x) - 1); break;
         case 61: x = x >= y ? 1 : 0; break;
         case 62: x = x > y ? 1 : 0; break;
@@ -364,7 +365,10 @@ static double graphSteps(const Graph &g, const Node &node) {
         const std::vector<long> &a = g.nodes[node.in[0]].t.shape;
         return a.size() < 2 ? -1 : a[a.size() - ([node.attrs containsString:@"transpose_lhs = true"] ? 2 : 1)];
     }
-    if (([node.op isEqual:@"conv_2d"] || [node.op isEqual:@"conv_2d_data_gradient"]) && node.in.size() == 2) {
+    // operations only the CPU runner has
+    for (NSString *cpu in @[@"band_part", @"gather_along_axis", @"scatter", @"scatter_nd", @"stencil", @"lstm", @"gru", @"singlegate_rnn", @"conv_3d"])
+        if ([node.op isEqual:cpu]) return -1;
+    if (([node.op isEqual:@"conv_2d"] || [node.op isEqual:@"conv_2d_data_gradient"]) && node.in.size() >= 2) {
         const std::vector<long> &w = g.nodes[node.in[1]].t.shape;
         return w.size() != 4 ? -1 : (double)w[0] * w[1] * w[[node.op isEqual:@"conv_2d"] ? 2 : 3];
     }

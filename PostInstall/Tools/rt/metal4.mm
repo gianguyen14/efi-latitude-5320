@@ -1537,11 +1537,10 @@ static void encodeML(WexM4Run *r, WexMLPipeline *p, NSArray<WexTensor *> *tensor
     [last endEncoding]; r->lastPipeline = nil;
     if (why) unsupported(why.UTF8String);
 }
-static void runML(WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
+static void runMLShared(WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
     NSMutableDictionary *inputs = [NSMutableDictionary new];
     NSArray<WexMLBinding *> *bindings = p->reflection->bindings;
     NSInteger zero[16] = {0}, packed[16];
-    for (WexTensor *x in tensors) if (x->data.storageMode == MTLStorageModePrivate) { unsupported("machine learning on the CPU with private tensors"); return; }
     for (WexMLBinding *b in bindings) {
         WexTensor *x = tensors[b->index];
         NSUInteger n = 1; for (NSUInteger i = 0; i < x->dims.rank; i++) { packed[i] = n; n *= [x->dims extentAtDimensionIndex:i]; }
@@ -1564,6 +1563,39 @@ static void runML(WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
                       strides:[[MTLTensorExtents alloc] initWithRank:x->dims.rank values:packed]];
     }
 }
+// The CPU cannot read a private tensor: each private buffer is copied to shared memory (once, however many tensors it holds),
+// the graph runs on those, and the buffers the outputs live in are copied back.
+static void runML(WexM4Run *r, WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
+    std::map<void *, id<MTLBuffer>> staged;   // private buffer -> its shared copy
+    std::vector<std::pair<WexTensor *, id<MTLBuffer>>> swapped;   // tensor, its private buffer
+    for (WexTensor *x in tensors)
+        if (x->data.storageMode == MTLStorageModePrivate) {
+            void *key = (__bridge void *)x->data;
+            if (!staged.count(key)) staged[key] = [p->dev newBufferWithLength:x->data.length options:MTLResourceStorageModeShared];
+            swapped.push_back({x, x->data});
+        }
+    if (!swapped.empty()) {
+        id<MTLCommandBuffer> cb = [r->queue commandBuffer];
+        id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+        for (auto &kv : staged) [bl copyFromBuffer:(__bridge id<MTLBuffer>)kv.first sourceOffset:0 toBuffer:kv.second destinationOffset:0 size:kv.second.length];
+        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        for (auto &t : swapped) t.first->data = staged[(__bridge void *)t.second];
+    }
+    runMLShared(p, tensors);
+    if (swapped.empty()) return;
+    for (auto &t : swapped) t.first->data = t.second;
+    NSMutableSet *back = [NSMutableSet set];
+    id<MTLCommandBuffer> cb = [r->queue commandBuffer];
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    for (WexMLBinding *b in p->reflection->bindings) {
+        WexTensor *x = tensors[b->index];
+        void *key = (__bridge void *)x->data;
+        if (!b->output || !staged.count(key) || [back containsObject:@((uintptr_t)key)]) continue;
+        [back addObject:@((uintptr_t)key)];
+        [bl copyFromBuffer:staged[key] sourceOffset:0 toBuffer:x->data destinationOffset:0 size:staged[key].length];
+    }
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+}
 @interface WexM4ML : NSObject { @public WexM4Buffer *owner; WexMLPipeline *pipeline; WexM4Table *table; } @property (copy) NSString *label; @end
 @implementation WexM4ML
 - (id<MTL4CommandBuffer>)commandBuffer { return owner; }
@@ -1573,7 +1605,7 @@ static void runML(WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
     WexMLPipeline *p = pipeline; if (!p || !table) { unsupported("network without a pipeline or argument table"); return; }
     NSArray<WexTensor *> *tensors = mlTensors(p, table->b); if (!tensors) return;
     if (p->kernels) [owner record:^(WexM4Run *r) { encodeML(r, p, tensors); }];
-    else [owner record:^(WexM4Run *r) { [r sync]; if (!getenv("WEXMETAL4_DRYRUN")) runML(p, tensors); }];
+    else [owner record:^(WexM4Run *r) { [r sync]; if (!getenv("WEXMETAL4_DRYRUN")) runML(r, p, tensors); }];
 }
 - (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {}
 - (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {}

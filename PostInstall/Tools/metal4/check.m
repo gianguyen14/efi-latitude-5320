@@ -1,6 +1,7 @@
 // Metal 4 compute through the Metal 3 emulation: each case builds Metal 4 objects, runs them and compares with the CPU.
 // Run with run.sh; without "run" the work is only encoded (nothing is committed to the GPU).
 #import <Metal/Metal.h>
+#import <CoreML/CoreML.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdlib.h>
 #include <string.h>
@@ -937,6 +938,125 @@ static int convCase(int how) {
 static int convAlone(void) { return convCase(0); }
 static int convTogether(void) { return convCase(1); }
 
+// The machine learning encoder between two GPU copies, against Core ML on the CPU (models of mlcpu/mkmodel.py), with packed
+// tensors, tensors with gaps and an offset, and (only where the graph runs on the GPU) private ones.
+static int mlRun(NSString *dir, NSString *name, int layout) {
+    NSError *e = nil;
+    id<MTLLibrary> l = [dev newLibraryWithURL:[NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/%@.mtlpackage", dir, name]] error:&e];
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.library = l; f.name = @"main";
+    MTL4MachineLearningPipelineDescriptor *pd = [MTL4MachineLearningPipelineDescriptor new]; pd.machineLearningFunctionDescriptor = f;
+    id<MTL4MachineLearningPipelineState> p = [compiler newMachineLearningPipelineStateWithDescriptor:pd error:&e];
+    if (!p) { printf("ml %s: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    NSURL *built = [MLModel compileModelAtURL:[NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/%@.mlpackage", dir, name]] error:&e];
+    MLModelConfiguration *config = [MLModelConfiguration new]; config.computeUnits = MLComputeUnitsCPUOnly;
+    MLModel *model = [MLModel modelWithContentsOfURL:built configuration:config error:&e];
+
+    id<MTLTensor> t[2]; id<MTLBuffer> data[2], staging[2]; NSUInteger count[2], gap[2][8], extent[2][8], rank[2], element[2], skip = layout == 1 ? 16 : 0;
+    BOOL half[2], whole[2], real = [name hasPrefix:@"real"];
+    for (id<MTLBinding> any in p.reflection.bindings) {
+        id<MTLTensorBinding> b = (id<MTLTensorBinding>)any; int i = (int)b.index;
+        half[i] = b.tensorDataType == MTLTensorDataTypeFloat16; whole[i] = b.tensorDataType == MTLTensorDataTypeInt32; element[i] = half[i] ? 2 : 4; rank[i] = b.dimensions.rank;
+        NSInteger v[8], s[8]; count[i] = 1; NSUInteger span = 1;
+        for (NSUInteger d = 0; d < rank[i]; d++) {
+            v[d] = extent[i][d] = [b.dimensions extentAtDimensionIndex:d]; count[i] *= v[d];
+            s[d] = gap[i][d] = d == 0 ? 1 : span; span = s[d] * v[d] + (layout == 1 ? 3 : 0);
+        }
+        NSUInteger bytesNeeded = (skip + span * element[i] + 255) & ~255ul;
+        staging[i] = buf(bytesNeeded); memset(staging[i].contents, 0, bytesNeeded);
+        data[i] = layout == 2 ? [dev newBufferWithLength:bytesNeeded options:MTLResourceStorageModePrivate] : buf(bytesNeeded);
+        MTLTensorDescriptor *d = [MTLTensorDescriptor new];
+        d.dimensions = [[MTLTensorExtents alloc] initWithRank:rank[i] values:v]; d.strides = [[MTLTensorExtents alloc] initWithRank:rank[i] values:s];
+        d.dataType = b.tensorDataType; d.usage = MTLTensorUsageMachineLearning; d.storageMode = layout == 2 ? MTLStorageModePrivate : MTLStorageModeShared;
+        t[i] = [data[i] newTensorWithDescriptor:d offset:skip error:&e];
+        if (!t[i]) { printf("ml %s tensor: %s\n", name.UTF8String, e.localizedDescription.UTF8String ?: "nil"); return -2; }
+    }
+    NSUInteger *gaps = &gap[0][0], *extents = &extent[0][0], *ranks = rank, *elements = element;
+    NSUInteger (^place)(int, NSUInteger) = ^NSUInteger(int i, NSUInteger k) {   // element k of tensor i in its buffer
+        NSUInteger at = 0; for (NSUInteger d = 0; d < ranks[i]; d++) { at += (k % extents[8 * i + d]) * gaps[8 * i + d]; k /= extents[8 * i + d]; } return skip / elements[i] + at; };
+    NSString *inName = model.modelDescription.inputDescriptionsByName.allKeys.firstObject;
+    MLMultiArray *x = [[MLMultiArray alloc] initWithShape:model.modelDescription.inputDescriptionsByName[inName].multiArrayConstraint.shape
+        dataType:half[0] ? MLMultiArrayDataTypeFloat16 : whole[0] ? MLMultiArrayDataTypeInt32 : MLMultiArrayDataTypeFloat32 error:&e];
+    for (NSUInteger k = 0; k < count[0]; k++) {
+        float v = (k % 13) * 0.25f - 1.5f;
+        if (whole[0]) v = k % 7;
+        if (real) v = k + 2 >= count[0] ? (k + 2 == count[0] ? 7 : 1234) : v * 0.002f;
+        x[k] = @(v);
+        if (whole[0]) ((int32_t *)staging[0].contents)[place(0, k)] = (int32_t)v;
+        else if (half[0]) ((__fp16 *)staging[0].contents)[place(0, k)] = v; else ((float *)staging[0].contents)[place(0, k)] = v;
+    }
+    id<MTL4ArgumentTable> table0 = table();
+    for (id<MTLBinding> b in p.reflection.bindings) [table0 setResource:t[b.index].gpuResourceID atBufferIndex:b.index];
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.type = MTLHeapTypePlacement; hd.size = p.intermediatesHeapSize; hd.storageMode = MTLStorageModePrivate;
+    id<MTL4CommandBuffer> cb = begin();
+    id<MTL4ComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c copyFromBuffer:staging[0] sourceOffset:0 toBuffer:data[0] destinationOffset:0 size:data[0].length]; [c endEncoding];
+    id<MTL4MachineLearningCommandEncoder> m = [cb machineLearningCommandEncoder];
+    [m setPipelineState:p]; [m setArgumentTable:table0]; [m dispatchNetworkWithIntermediatesHeap:[dev newHeapWithDescriptor:hd]]; [m endEncoding];
+    c = [cb computeCommandEncoder];
+    [c copyFromBuffer:data[1] sourceOffset:0 toBuffer:staging[1] destinationOffset:0 size:data[1].length]; [c endEncoding];
+    if (!finish(@[cb], nil)) return -2;
+    if (!run) return -1;
+    id<MLFeatureProvider> result = [model predictionFromFeatures:[[MLDictionaryFeatureProvider alloc] initWithDictionary:@{inName: x} error:&e] error:&e];
+    if (real) {   // probabilities by label against a row in the graph's own order: both sorted
+        NSArray *want = nil;
+        for (NSString *key in result.featureNames) { NSDictionary *d = [result featureValueForName:key].dictionaryValue; if (d.count) want = [d.allValues sortedArrayUsingSelector:@selector(compare:)]; }
+        if (!want) {   // not a classifier: plain numbers
+            MLMultiArray *a = [result featureValueForName:result.featureNames.anyObject].multiArrayValue;
+            NSMutableArray *all = [NSMutableArray array]; for (NSInteger k = 0; k < a.count; k++) [all addObject:a[k]];
+            want = [all sortedArrayUsingSelector:@selector(compare:)];
+        }
+        if (!want || want.count != count[1]) return -2;
+        NSMutableArray *got = [NSMutableArray array];
+        for (NSUInteger k = 0; k < count[1]; k++) [got addObject:@(((float *)staging[1].contents)[place(1, k)])];
+        [got sortUsingSelector:@selector(compare:)];
+        int wrong = 0; for (NSUInteger k = 0; k < count[1]; k++) wrong += !(fabsf([got[k] floatValue] - [want[k] floatValue]) <= 1e-4f);
+        if (wrong) printf("ml %s layout %d: %d wrong of %lu, got %s want %s\n", name.UTF8String, layout, wrong, (unsigned long)count[1], [got componentsJoinedByString:@" "].UTF8String, [want componentsJoinedByString:@" "].UTF8String);
+        return wrong;
+    }
+    MLMultiArray *y = [[result featureValueForName:@"out"] multiArrayValue];
+    if (!y || (NSUInteger)y.count != count[1]) return -2;
+    int bad = 0;
+    for (NSUInteger k = 0; k < count[1]; k++) {
+        NSMutableArray *index = [NSMutableArray array]; NSUInteger rest = k;
+        for (NSInteger d = (NSInteger)y.shape.count - 1; d >= 0; d--) { [index insertObject:@(rest % y.shape[d].unsignedLongValue) atIndex:0]; rest /= y.shape[d].unsignedLongValue; }
+        float want = [y objectForKeyedSubscript:index].floatValue;
+        float got = whole[1] ? (float)((int32_t *)staging[1].contents)[place(1, k)] : half[1] ? ((__fp16 *)staging[1].contents)[place(1, k)] : ((float *)staging[1].contents)[place(1, k)];
+        bad += !(fabsf(got - want) <= (half[1] ? 1e-2f : 1e-4f) * fmaxf(1, fabsf(want)));
+    }
+    if (bad) printf("ml %s layout %d: %d wrong of %lu\n", name.UTF8String, layout, bad, (unsigned long)count[1]);
+    return bad;
+}
+static int mlCase(void) {
+    const char *dir = getenv("WEXML_DIR"); if (!dir) return -3;
+    int bad = 0, layouts = getenv("WEXML_CPU") ? 2 : 3;
+    for (NSString *name in @[@"mlp", @"half", @"mix", @"conv", @"math", @"math2", @"act", @"cmp", @"reduce", @"pool", @"edge", @"edgehalf", @"shapes", @"deconv", @"tokens"])
+        for (int layout = 0; layout < layouts; layout++) {
+            int r = mlRun(@(dir), name, layout);
+            if (r == -2) return -2;
+            if (r > 0) bad += r;
+        }
+    int others = 0;
+    for (NSString *name in @[@"real1", @"real2", @"real3"]) {
+        if (![NSFileManager.defaultManager fileExistsAtPath:[NSString stringWithFormat:@"%s/%@.mtlpackage", dir, name]]) continue;
+        for (int layout = 0; layout < layouts; layout++) {
+            int r = mlRun(@(dir), name, layout);
+            if (r == -2) return -2;
+            if (r > 0) bad += r;
+        }
+        others++;
+    }
+    if (getenv("WEXMETAL4_LOG")) printf("ml: %d models of others included\n", others);
+    // a graph with an operation that is not written is refused when the pipeline is made, not silently run
+    NSError *e = nil;
+    MTL4LibraryFunctionDescriptor *f = [MTL4LibraryFunctionDescriptor new]; f.name = @"main";
+    f.library = [dev newLibraryWithURL:[NSURL fileURLWithPath:[@(dir) stringByAppendingString:@"/unknown.mtlpackage"]] error:&e];
+    MTL4MachineLearningPipelineDescriptor *pd = [MTL4MachineLearningPipelineDescriptor new]; pd.machineLearningFunctionDescriptor = f;
+    if ([compiler newMachineLearningPipelineStateWithDescriptor:pd error:&e] || ![e.localizedDescription containsString:@"unsupported op"]) {
+        printf("ml unknown: not refused (%s)\n", e.localizedDescription.UTF8String ?: "no error"); bad++;
+    }
+    return run ? bad : -1;
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     run = argc > 1 && !strcmp(argv[1], "run"); const char *only = run && argc > 2 ? argv[2] : (argc > 1 && strcmp(argv[1], "run") ? argv[1] : NULL);
     dev = MTLCreateSystemDefaultDevice();
@@ -955,7 +1075,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         {"tileplain", tilePlain}, {"rtable", renderTable},
         {"rtableother", renderTableOther}, {"accelgpu", accelGpu}, {"accelnone", accelNone},
         {"newcalls", newCalls}, {"clock", clockRate},
-        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"conv", convAlone}, {"convshared", convTogether}, {"matmulshared", matmulTogether}, {"matmul", matmulPlain}, {"matmuladd", matmulAdd}, {"matmulslice", matmulSlice}, {"tensor", tensorCase}, {"tensorbox", tensorBoxed}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}};
+        {"linkeddev", linkedDevice}, {"motionpriv", motionPrivate}, {"conv", convAlone}, {"convshared", convTogether}, {"matmulshared", matmulTogether}, {"matmul", matmulPlain}, {"matmuladd", matmulAdd}, {"matmulslice", matmulSlice}, {"tensor", tensorCase}, {"tensorbox", tensorBoxed}, {"motionbox", motionBox}, {"motiontrifn", motionTriFn}, {"resolvepriv", resolvePrivate}, {"ml", mlCase}};
     int failed = 0;
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         if (only && strcmp(only, cases[i].name)) continue;

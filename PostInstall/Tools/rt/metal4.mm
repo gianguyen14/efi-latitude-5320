@@ -11,7 +11,10 @@
 // kernels over the attachments (see tileToCompute).
 // Tensors: kernel arguments and argument buffers (read, write, extents, slice) and MetalPerformancePrimitives matmul2d and
 // convolution2d (tensorops.metal; device memory tensors, no cooperative tensors). No 4 bit types: no compiler here has them.
-// No machine learning encoder: it would run on MPSGraph, whose matrix product gives zeros or crashes on this GPU.
+// Machine learning encoder: the .mtlpackage graph (mlgraph.h; some fifty operations, float32/16 and int32) runs on the GPU with our kernels
+// (mlgpu.h; MPSGraph's matrix product is wrong on this GPU), in concurrent encoders of its own, cut into several command
+// buffers when long. A graph with a loop too long for one thread, or WEXML_CPU=1, runs on the CPU: the work before it is then committed and waited for. Bindings are the graph's inputs then its outputs, in order
+// (an assumption: there is no Metal 4 device here to compare with); the pipeline's reflection says which is which.
 // Not possible or not done on this driver and compiler: sparse resources (answered NO), depth
 // bounds test (ignored), explicit tile layouts and multisampled imageblocks; the compiler crashes building moving curves
 // (also without Metal 4).
@@ -29,6 +32,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #include <map>
+#include "mlgpu.h"
 
 #define LOG(...) do { if (getenv("WEXMETAL4_LOG")) fprintf(stderr, "wexmetal4: " __VA_ARGS__), fputc('\n', stderr); } while (0)
 static void unsupported(const char *what) { fprintf(stderr, "wexmetal4: unsupported: %s\n", what); }
@@ -615,6 +619,8 @@ static void runTile(WexM4Run *r, WexM4TilePipeline *tp, MTLSize threads, const B
 
 @class WexM4Buffer, WexM4Render;
 static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass);   // defined with the render encoder
+static id makeML(WexM4Buffer *buffer);                                        // defined after the tensors
+static id mlPipeline(id<MTLDevice> dev, MTL4MachineLearningPipelineDescriptor *d, NSError **e);
 @interface WexM4Encoder : NSObject <MTL4ComputeCommandEncoder> {
     WexM4Buffer *owner; BOOL ended;
     id<MTLComputePipelineState> pipeline; WexM4Table *table; NSUInteger memory[16];
@@ -640,7 +646,7 @@ static id makeRender(WexM4Buffer *buffer, MTL4RenderPassDescriptor *pass);   // 
 - (id<MTL4ComputeCommandEncoder>)computeCommandEncoder { LOG("computeCommandEncoder"); return [[WexM4Encoder alloc] initOn:self]; }
 - (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { return makeRender(self, d); }
 - (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d options:(MTL4RenderEncoderOptions)o { return makeRender(self, d); }
-- (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { unsupported("machine learning encoder"); return nil; }
+- (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder { LOG("machineLearningCommandEncoder"); return makeML(self); }
 - (void)useResidencySet:(id<MTLResidencySet>)s { if (s && ![sets containsObject:s]) [sets addObject:s]; }
 - (void)useResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])s count:(NSUInteger)n { for (NSUInteger i = 0; i < n; i++) [self useResidencySet:s[i]]; }
 - (void)pushDebugGroup:(NSString *)s { [self record:^(WexM4Run *r) { [r->cb pushDebugGroup:s]; }]; }
@@ -1338,7 +1344,7 @@ static BOOL dryRun(void) { static int on = -1; if (on < 0) on = getenv("WEXMETAL
     id<MTLFunction> f = function(d.functionDescriptor, e); if (!f) return nil;
     WexM4Binary *b = [WexM4Binary new]; b->fn = f; b->name = [d.name copy] ?: f.name; b->from = libraryOf(d.functionDescriptor); return b;
 }
-- (id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)d error:(NSError **)e { unsupported("machine learning pipelines"); if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:7 userInfo:@{NSLocalizedDescriptionKey: @"machine learning is not emulated"}]; return nil; }
+- (id<MTL4MachineLearningPipelineState>)newMachineLearningPipelineStateWithDescriptor:(MTL4MachineLearningPipelineDescriptor *)d error:(NSError **)e { return mlPipeline(dev, d, e); }
 // the asynchronous forms: done before they return
 - (id<MTL4CompilerTask>)finished { WexM4Task *t = [WexM4Task new]; t->owner = self; return t; }
 - (id<MTL4CompilerTask>)newLibraryWithDescriptor:(MTL4LibraryDescriptor *)d completionHandler:(MTLNewLibraryCompletionHandler)h { NSError *e = nil; id l = [self newLibraryWithDescriptor:d error:&e]; h(l, e); return [self finished]; }
@@ -1423,8 +1429,163 @@ static id newTensor(id<MTLDevice> dev, MTLTensorDescriptor *d, id<MTLBuffer> b, 
     for (NSUInteger i = 0; i < s.rank; i++) { table[1 + i] = [s extentAtDimensionIndex:i] * tensorElement(d.dataType); table[17 + i] = v[i]; }
     t->info = [dev newBufferWithBytes:table length:sizeof table options:MTLResourceStorageModeShared];
     objc_setAssociatedObject(t->info, &tensorData, b, OBJC_ASSOCIATION_RETAIN);
+    @synchronized (registryLock) { byId[t->info.gpuAddress] = t; }   // the machine learning encoder finds the tensor by its id
     return t;
 }
+
+// ---- machine learning: the graph of a .mtlpackage, on the CPU --------------------------------------------------------------
+@interface WexMLLibrary : NSObject { @public NSURL *url; id<MTLDevice> dev; } @property (copy) NSString *label; @end
+@implementation WexMLLibrary
+- (id<MTLDevice>)device { return dev; }
+- (NSArray<NSString *> *)functionNames { return @[@"main"]; }
+@end
+@interface WexMLBinding : NSObject <MTLTensorBinding> { @public NSString *name; NSUInteger index; BOOL output; MTLTensorDataType type; MTLTensorExtents *dims; } @end
+@implementation WexMLBinding
+- (NSString *)name { return name; }
+- (MTLBindingType)type { return MTLBindingTypeTensor; }
+- (MTLBindingAccess)access { return output ? MTLBindingAccessReadWrite : MTLBindingAccessReadOnly; }
+- (NSUInteger)index { return index; }
+- (BOOL)isUsed { return YES; }
+- (BOOL)isArgument { return YES; }
+- (MTLTensorDataType)tensorDataType { return type; }
+- (MTLDataType)indexType { return MTLDataTypeInt; }
+- (MTLTensorExtents *)dimensions { return dims; }
+@end
+@interface WexMLReflection : NSObject { @public NSArray *bindings; } @end
+@implementation WexMLReflection
+- (NSArray *)bindings { return bindings; }
+@end
+@interface WexMLPipeline : NSObject { @public id<MTLDevice> dev; Graph graph; id<MTLLibrary> kernels; NSMutableDictionary *weights; WexMLReflection *reflection; } @property (copy) NSString *label; @end
+@implementation WexMLPipeline
+- (id<MTLDevice>)device { return dev; }
+- (id)reflection { return reflection; }
+- (NSUInteger)intermediatesHeapSize { return 4096; }   // nothing is kept in it; a heap of no size cannot be made
+- (NSUInteger)allocatedSize { return 0; }
+@end
+static id mlPipeline(id<MTLDevice> dev, MTL4MachineLearningPipelineDescriptor *d, NSError **e) {
+    MTL4LibraryFunctionDescriptor *f = (MTL4LibraryFunctionDescriptor *)d.machineLearningFunctionDescriptor;
+    WexMLLibrary *l = [f isKindOfClass:MTL4LibraryFunctionDescriptor.class] && [(id)f.library isKindOfClass:WexMLLibrary.class] ? (WexMLLibrary *)f.library : nil;
+    Graph graph;
+    NSString *why = l ? graphParse(l->url, graph) : @"not a machine learning package this can read";
+    // run it once on zeros: an operation that is not written yet is reported now, not at the first dispatch
+    if (!why) {
+        NSMutableDictionary *zeros = [NSMutableDictionary new];
+        for (auto &in : graph.inputs) {
+            const Node &n = graph.nodes[in.second];
+            zeros[@(in.first.c_str())] = [NSMutableData dataWithLength:wexml::count(n.t.shape) * (n.half ? 2 : 4)];
+        }
+        NSString *failed = nil; if (!graphRun(graph, zeros, &failed)) why = failed ?: @"the graph did not run";
+    }
+    if (why) {
+        unsupported(why.UTF8String);
+        if (e) *e = [NSError errorWithDomain:@"wexmetal4" code:7 userInfo:@{NSLocalizedDescriptionKey: why}];
+        return nil;
+    }
+    WexMLPipeline *p = [WexMLPipeline new]; p->dev = dev; p->graph = graph; p->weights = [NSMutableDictionary new]; p.label = d.label;
+    if (!getenv("WEXML_CPU") && graphFitsGPU(graph)) {
+        NSError *bad = nil; p->kernels = graphKernels(dev, &bad);
+        if (!p->kernels) LOG("machine learning kernels did not build: %s", bad.localizedDescription.UTF8String);
+    }
+    LOG("machine learning pipeline: %lu steps, on the %s", (unsigned long)graph.nodes.size(), p->kernels ? "GPU" : "CPU");
+    NSMutableArray *bindings = [NSMutableArray new];
+    auto bind = ^(const std::pair<std::string, int> &io, BOOL output) {
+        const Node &n = p->graph.nodes[io.second];
+        WexMLBinding *b = [WexMLBinding new]; b->name = @(io.first.c_str()); b->index = bindings.count; b->output = output;
+        b->type = n.half ? MTLTensorDataTypeFloat16 : n.integer ? MTLTensorDataTypeInt32 : MTLTensorDataTypeFloat32;
+        NSInteger v[16]; NSUInteger rank = MIN(n.t.shape.size(), (size_t)16);
+        for (NSUInteger i = 0; i < rank; i++) v[i] = n.t.shape[rank - 1 - i];   // Metal counts the innermost dimension first
+        b->dims = [[MTLTensorExtents alloc] initWithRank:rank values:v];
+        [bindings addObject:b];
+    };
+    for (auto &in : graph.inputs) bind(in, NO);
+    for (auto &out : graph.outputs) bind(out, YES);
+    p->reflection = [WexMLReflection new]; p->reflection->bindings = bindings;
+    return p;
+}
+// the tensor in each slot of the pipeline, or nil with the reason printed
+static NSArray<WexTensor *> *mlTensors(WexMLPipeline *p, const Bindings &t) {
+    NSMutableArray<WexTensor *> *tensors = [NSMutableArray new];
+    for (WexMLBinding *b in p->reflection->bindings) {
+        id o = b->index < t.nb ? objectFor(t.buffer[b->index]) : nil;
+        WexTensor *x = [o isKindOfClass:WexTensor.class] ? o : nil;
+        BOOL fits = x && x->type == b->type && x->dims.rank == b->dims.rank && !(x->offset % tensorElement(x->type));
+        for (NSUInteger i = 0; fits && i < b->dims.rank; i++) fits = [x->dims extentAtDimensionIndex:i] == [b->dims extentAtDimensionIndex:i];
+        if (!fits) { fprintf(stderr, "wexmetal4: unsupported: machine learning slot %lu (%s) has no tensor of the right shape and type\n", (unsigned long)b->index, b->name.UTF8String); return nil; }
+        [tensors addObject:x];
+    }
+    return tensors;
+}
+static void encodeML(WexM4Run *r, WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
+    std::map<std::string, GraphTensor> io;
+    for (WexMLBinding *b in p->reflection->bindings) {
+        WexTensor *x = tensors[b->index];
+        GraphTensor g; g.buffer = x->data; g.offset = x->offset;
+        for (NSUInteger i = x->strides.rank; i-- > 0;) g.strides.push_back([x->strides extentAtDimensionIndex:i]);
+        io[b->name.UTF8String] = g;
+    }
+    [r end];
+    id<MTLComputeCommandEncoder> e = [r->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];   // see mlgpu.h
+    // a long graph is cut into several command buffers of the queue (one that runs too long resets the GPU)
+    __block id<MTLComputeCommandEncoder> last = e;
+    NSString *why = graphEncode(p->graph, p->kernels, e, io, p->weights, ^(id<MTLComputeCommandEncoder> old) {
+        [old endEncoding];
+        id<MTLCommandBuffer> full = r->cb;
+        if (!getenv("WEXMETAL4_DRYRUN")) [full commit];
+        r->cb = [r->queue commandBuffer]; r->cb.label = full.label;
+        return last = [r->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    }, getenv("WEXML_BUDGET") ? atof(getenv("WEXML_BUDGET")) : 1e8);
+    [last endEncoding]; r->lastPipeline = nil;
+    if (why) unsupported(why.UTF8String);
+}
+static void runML(WexMLPipeline *p, NSArray<WexTensor *> *tensors) {
+    NSMutableDictionary *inputs = [NSMutableDictionary new];
+    NSArray<WexMLBinding *> *bindings = p->reflection->bindings;
+    NSInteger zero[16] = {0}, packed[16];
+    for (WexTensor *x in tensors) if (x->data.storageMode == MTLStorageModePrivate) { unsupported("machine learning on the CPU with private tensors"); return; }
+    for (WexMLBinding *b in bindings) {
+        WexTensor *x = tensors[b->index];
+        NSUInteger n = 1; for (NSUInteger i = 0; i < x->dims.rank; i++) { packed[i] = n; n *= [x->dims extentAtDimensionIndex:i]; }
+        if (b->output) continue;
+        NSMutableData *d = [NSMutableData dataWithLength:n * tensorElement(x->type)];
+        [x getBytes:d.mutableBytes strides:[[MTLTensorExtents alloc] initWithRank:x->dims.rank values:packed]
+            fromSliceOrigin:[[MTLTensorExtents alloc] initWithRank:x->dims.rank values:zero] sliceDimensions:x->dims];
+        inputs[b->name] = d;
+    }
+    NSString *why = nil;
+    NSDictionary<NSString *, NSData *> *results = graphRun(p->graph, inputs, &why);
+    if (!results) { unsupported(why.UTF8String); return; }
+    for (WexMLBinding *b in bindings) {
+        if (!b->output) continue;
+        WexTensor *x = tensors[b->index];
+        NSUInteger n = 1; for (NSUInteger i = 0; i < x->dims.rank; i++) { packed[i] = n; n *= [x->dims extentAtDimensionIndex:i]; }
+        NSData *d = results[b->name];
+        if (d.length != n * tensorElement(x->type)) { unsupported("machine learning result of another size"); return; }
+        [x replaceSliceOrigin:[[MTLTensorExtents alloc] initWithRank:x->dims.rank values:zero] sliceDimensions:x->dims withBytes:d.bytes
+                      strides:[[MTLTensorExtents alloc] initWithRank:x->dims.rank values:packed]];
+    }
+}
+@interface WexM4ML : NSObject { @public WexM4Buffer *owner; WexMLPipeline *pipeline; WexM4Table *table; } @property (copy) NSString *label; @end
+@implementation WexM4ML
+- (id<MTL4CommandBuffer>)commandBuffer { return owner; }
+- (void)setPipelineState:(id)s { pipeline = s; }
+- (void)setArgumentTable:(id<MTL4ArgumentTable>)t { table = (WexM4Table *)t; }
+- (void)dispatchNetworkWithIntermediatesHeap:(id<MTLHeap>)heap {
+    WexMLPipeline *p = pipeline; if (!p || !table) { unsupported("network without a pipeline or argument table"); return; }
+    NSArray<WexTensor *> *tensors = mlTensors(p, table->b); if (!tensors) return;
+    if (p->kernels) [owner record:^(WexM4Run *r) { encodeML(r, p, tensors); }];
+    else [owner record:^(WexM4Run *r) { [r sync]; if (!getenv("WEXMETAL4_DRYRUN")) runML(p, tensors); }];
+}
+- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {}
+- (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {}
+- (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v {}
+- (void)updateFence:(id<MTLFence>)f afterEncoderStages:(MTLStages)s {}
+- (void)waitForFence:(id<MTLFence>)f beforeEncoderStages:(MTLStages)s {}
+- (void)insertDebugSignpost:(NSString *)s {}
+- (void)pushDebugGroup:(NSString *)s {}
+- (void)popDebugGroup {}
+- (void)endEncoding {}
+@end
+static id makeML(WexM4Buffer *buffer) { WexM4ML *m = [WexM4ML new]; m->owner = buffer; return m; }
 static id owned(id o) { if (o) CFRetain((__bridge CFTypeRef)o); return o; }
 // ---- hooks -----------------------------------------------------------------------------------------------------------------
 static void trackBuffers(Class c, BOOL heap) {
@@ -1537,6 +1698,11 @@ extern "C" void wexMetal4Install(Class c) {
     trackBuffers(c, NO);
     trackBuffers(objc_getClass("MTLIGAccelHeap"), YES);
     giveIds("MTLIGAccelTexture"); giveIds("MTLIGSampler");
+    SEL url = @selector(newLibraryWithURL:error:);
+    __block IMP ourl = swap(c, url, ^id(id self, NSURL *u, NSError **e) {
+        if (![u.pathExtension isEqualToString:@"mtlpackage"]) return ((id (*)(id, SEL, NSURL *, NSError **))ourl)(self, url, u, e);
+        WexMLLibrary *l = [WexMLLibrary new]; l->url = u; l->dev = self; return owned(l);
+    });
     swap(c, @selector(newTensorWithDescriptor:error:), ^id(id self, MTLTensorDescriptor *d, NSError **e) { return owned(newTensor(self, d, nil, 0, e)); });
     swap(c, @selector(tensorSizeAndAlignWithDescriptor:), ^MTLSizeAndAlign(id self, MTLTensorDescriptor *d) { return (MTLSizeAndAlign){tensorLayout(d, NULL), 16}; });
     swap(objc_getClass("MTLIGAccelBuffer"), @selector(newTensorWithDescriptor:offset:error:), ^id(id<MTLBuffer> self, MTLTensorDescriptor *d, NSUInteger o, NSError **e) { return owned(newTensor(self.device, d, self, o, e)); });

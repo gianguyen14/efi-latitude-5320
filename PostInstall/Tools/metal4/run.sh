@@ -9,7 +9,16 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(mktemp -d /tmp/metal4.XXXXXX) || exit 1
 trap 'rm -rf "$out"' EXIT
-clang -fobjc-arc -O2 -Wall -Wno-missing-braces -framework Foundation -framework Metal -framework QuartzCore "$here/check.m" -o "$out/check" || exit 1
+clang -fobjc-arc -O2 -Wall -Wno-missing-braces -framework Foundation -framework Metal -framework QuartzCore -framework CoreML "$here/check.m" -o "$out/check" || exit 1
+# the model of the machine learning case
+python3 -I "$here/mlcpu/mkmodel.py" "$out" && export WEXML_DIR="$out"
+# classifiers that macOS carries, when they are there: models nobody wrote for this test
+n=0
+for m in /Library/Trial/v7/AssetStore/assets/*/*/content/BlackPearlM*.mlpackage \
+    /System/Library/PrivateFrameworks/MCCKitCategorization_macOS.framework/Versions/A/Resources/BlackPearlAssets/*/*/BlackPearlSender.mlpackage; do
+    [ -d "$m" ] && n=$((n+1)) && ln -s "$m" "$out/real$n.mlpackage"
+done
+for m in "$out"/*.mlpackage; do xcrun metal-package-builder "$m" -o "${m%.mlpackage}.mtlpackage" >/dev/null || unset WEXML_DIR; done
 case "${1:-}" in run) ;; *) export WEXMETAL4_DRYRUN=1 ;; esac
 [ -z "${SYSTEM:-}" ] || { WEXM4_MESH=1 WEXRT_METAL4=1 "$out/check" "$@"; exit; }
 if [ -n "${BUNDLES:-}" ]; then

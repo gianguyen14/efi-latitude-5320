@@ -89,6 +89,17 @@ static std::vector<float> attr(NSString *attrs, NSString *name, long n) {
     return out;
 }
 
+// like broadcast, but a dimension of b that is smaller than the result's (not 1) holds one value per block of
+// out/b elements: the scales of block-wise quantized weights
+static long blocks(long i, const std::vector<long> &out, const std::vector<long> &b) {
+    long at = 0, stride = 1;
+    for (int d = (int)out.size() - 1, e = (int)b.size() - 1; e >= 0; d--, e--) {
+        long c = i % out[d]; i /= out[d];
+        long step = b[e] == 1 ? 0 : c / (out[d] / b[e]);
+        at += step * stride; stride *= b[e];
+    }
+    return at;
+}
 // index into b of the element at flat index i of the broadcast result
 static long broadcast(long i, const std::vector<long> &out, const std::vector<long> &b) {
     long at = 0, scale = 1;
@@ -544,6 +555,10 @@ static bool apply(NSString *op, NSString *attrs, const std::vector<const Tensor 
 }  // namespace wexml
 
 // the package printed by MPSGraph, which is loaded only now: this code also sits in the driver copy of every Metal process
+#ifndef NIBBLE_LOW
+#define NIBBLE_LOW 0
+#define NIBBLE_HIGH 4
+#endif
 static NSString *graphText(NSURL *package) {
     dlopen("/System/Library/Frameworks/MetalPerformanceShadersGraph.framework/MetalPerformanceShadersGraph", RTLD_NOW);
     id made = [NSClassFromString(@"MPSGraphExecutable") alloc];
@@ -635,11 +650,18 @@ static NSString *graphParse(NSURL *package, Graph &g) {
                 size_t size = varint(raw, weights.length, start);
                 varint(raw, weights.length, start);
                 bool bytes8 = [element isEqual:@"ui8"] || [element isEqual:@"si8"];   // quantized weights: one byte each
-                if (!at || !(node.half || bytes8 || [element isEqual:@"f32"]) || size != (size_t)n * (bytes8 ? 1 : node.half ? 2 : 4) || start + size > weights.length)
+                bool nibbles = [element isEqual:@"ui4"] || [element isEqual:@"si4"];  // or two to a byte
+                if (!at || !(node.half || bytes8 || nibbles || [element isEqual:@"f32"]) || size != (nibbles ? (size_t)(n + 1) / 2 : (size_t)n * (bytes8 ? 1 : node.half ? 2 : 4)) || start + size > weights.length)
                     return [@"cannot load weight " stringByAppendingString:buffer[1]];
                 if (bytes8) {
                     node.t.v.resize(n);
                     for (long k = 0; k < n; k++) node.t.v[k] = [element isEqual:@"ui8"] ? (float)raw[start + k] : (float)(int8_t)raw[start + k];
+                } else if (nibbles) {
+                    node.t.v.resize(n);
+                    for (long k = 0; k < n; k++) {
+                        int q = (raw[start + k / 2] >> (k % 2 ? NIBBLE_HIGH : NIBBLE_LOW)) & 15;
+                        node.t.v[k] = [element isEqual:@"si4"] && q > 7 ? (float)(q - 16) : (float)q;
+                    }
                 } else load(raw + start, n, node.half, node.t.v);
             } else if (!dense || !numbers(dense[1], n, element, node.t.v)) {
                 return [@"cannot read: " stringByAppendingString:line];
@@ -657,8 +679,8 @@ static NSString *graphParse(NSURL *package, Graph &g) {
                 const Tensor &d = g.nodes[node.in[0]].t, &sc = g.nodes[node.in[1]].t, &zp = g.nodes[node.in[2]].t, &bi = g.nodes[node.in[3]].t;
                 node.t.v.resize(n);
                 for (long k = 0; k < n; k++) {
-                    float r = (d.v[broadcast(k, node.t.shape, d.shape)] - zp.v[broadcast(k, node.t.shape, zp.shape)]) *
-                              sc.v[broadcast(k, node.t.shape, sc.shape)] + bi.v[broadcast(k, node.t.shape, bi.shape)];
+                    float r = (d.v[blocks(k, node.t.shape, d.shape)] - zp.v[blocks(k, node.t.shape, zp.shape)]) *
+                              sc.v[blocks(k, node.t.shape, sc.shape)] + bi.v[blocks(k, node.t.shape, bi.shape)];
                     node.t.v[k] = node.half ? (float)(_Float16)r : r;
                 }
                 node.op = @"constant"; node.in.clear();

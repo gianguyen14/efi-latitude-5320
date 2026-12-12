@@ -1,6 +1,6 @@
 # AirDrop (AWDL) Trên Intel AX201 Với ForbiddenItlwm
 
-> **Cập nhật 2026-12-12 (macOS Tahoe 26.7.1):** EFI đang dùng ForbiddenItlwm `0.7.0-beta.3` và BTLEAdvFixup `0.9.12` (bản Tahoe). Đã kiểm tra: Wi-Fi 5 GHz kết nối sau reboot. AirDrop **chưa** thử lại với bản này; phần dưới ghi kết quả của bản cũ.
+> **Cập nhật 2026-12-12 (macOS Tahoe 26.7.1):** EFI đang dùng ForbiddenItlwm `0.7.0-beta.3` và BTLEAdvFixup `0.9.12` (bản Tahoe). Đã kiểm tra: Wi-Fi 5 GHz kết nối sau reboot. AirDrop hoạt động với bản này (người dùng xác nhận 2026-12-12); phần dưới ghi chi tiết của bản cũ.
 >
 > * `ForbiddenItlwm-0.7.0-beta.3-Tahoe.zip`: `1590a9ea777df691ebf61b5a460d07eeea7007c1121c7e8eaabae17af21ddd0d`
 > * `BTLEAdvFixup-0.9.12-Tahoe.zip`: `c7790d2f07b58d8311d254ceb832fa2af435893db3a69a9eacfadef6deeb9f61`

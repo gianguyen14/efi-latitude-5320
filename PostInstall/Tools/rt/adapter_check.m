@@ -53,7 +53,7 @@ static NSData *bitcode(id<MTLFunction> f) {
     SEL s = NSSelectorFromString(@"bitcodeData");
     return (NSData *)((dispatch_data_t (*)(id, SEL))[(id)f methodForSelector:s])(f, s);
 }
-static int direct(const char *directory) {
+static int direct(const char *directory, int repetitions) {
     id<MTLDevice> d = device();
     NSData *good = bitcode(function(d, YES)), *bad = bitcode(function(d, NO));
     void *adapter = dlopen([@(directory) stringByAppendingString:@"/adapter.dylib"].fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
@@ -65,8 +65,8 @@ static int direct(const char *directory) {
     const char *first = compile(c, good), *broken = compile(c, bad), *after = compile(c, good);
     printf("good: %s\nbad: %s\ngood again: %s\n", first ?: "ok", broken ?: "ok", after ?: "ok");
     int wrong = 0;
-    for (int i = 0; i < 300; i++) wrong += !compile(c, bad) + !!compile(c, good);
-    printf("300 more bad/good pairs on the same compiler, unexpected results: %d\n", wrong);
+    for (int i = 0; i < repetitions; i++) wrong += !compile(c, bad) + !!compile(c, good);
+    printf("%d more bad/good pairs on the same compiler, unexpected results: %d\n", repetitions, wrong);
     // mesh emulation sends no compute state at all; anything else that is not a whole state stays rejected
     uint8_t state[0xd8] = {3}; state[0xd7] = 1;
     const char *empty = request(c, state, 0, 0, good), *flagged = request(c, state, 0, 1, good), *half = request(c, state, 8, 0, good);
@@ -106,9 +106,10 @@ static int service(const char *adapter) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     @autoreleasepool {
-        if (argc == 3 && !strcmp(argv[1], "direct")) return direct(argv[2]);
+        if (argc == 3 && !strcmp(argv[1], "direct")) return direct(argv[2], 300);
+        if (argc == 3 && !strcmp(argv[1], "direct-smoke")) return direct(argv[2], 3);
         if (argc >= 2 && !strcmp(argv[1], "service")) return service(argc > 2 ? argv[2] : NULL);
-        puts("usage: check direct <directory> | check service [adapter.dylib]");
+        puts("usage: check {direct|direct-smoke} <directory> | check service [adapter.dylib]");
         return 2;
     }
 }
